@@ -41,10 +41,12 @@ pub fn detect_agent(explicit: Option<String>) -> Option<String> {
             return Some(trimmed);
         }
     }
-    if let Ok(a) = std::env::var("ATOCK_AGENT") {
-        let trimmed = a.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
+    for var in ["ATOCK_AGENT", "LC_ATOCK_AGENT"] {
+        if let Ok(a) = std::env::var(var) {
+            let trimmed = a.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
         }
     }
 
@@ -427,9 +429,9 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
             || std::io::stderr().is_terminal());
     let isolate_pgid = !is_any_tty;
 
-    // For non-TTY foreground tasks (all agents, scripts, and `--on remote`), tee stdout+stderr
-    // into `grant_log_path` so `atock logs <id>` and AtockBar can view live read-only output!
-    let tee_log = !is_any_tty && grant_log_path.is_some();
+    // Always tee stdout + stderr to `grant_log_path` when provided so `atock logs <id>`
+    // and AtockBar's read-only View Output work for every task (including PTY-run agent tasks!).
+    let tee_log = grant_log_path.is_some();
 
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)

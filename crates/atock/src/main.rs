@@ -208,7 +208,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
             "--on" | "--host" => {
                 on_host = Some(next_val(args, &mut i, a)?);
             }
-            "--agent" => {
+            "-a" | "--agent" | "--user-agent" => {
                 agent = Some(next_val(args, &mut i, a)?);
             }
             "-bg" | "--bg" | "--detach" => {
@@ -662,6 +662,7 @@ async fn cmd_inspect(cfg: &Config, args: &[String]) -> Result<()> {
 async fn cmd_logs(cfg: &Config, args: &[String]) -> Result<()> {
     let mut on_host: Option<String> = None;
     let mut id_arg: Option<String> = None;
+    let mut follow = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -669,6 +670,7 @@ async fn cmd_logs(cfg: &Config, args: &[String]) -> Result<()> {
                 print_subcommand_help("logs");
                 return Ok(());
             }
+            "-f" | "--follow" => follow = true,
             "--on" | "--host" => on_host = Some(next_val(args, &mut i, "--on")?),
             a if a.starts_with('-') => ui::usage_error(&format!("unknown flag '{a}'"), None),
             a => id_arg = Some(a.to_string()),
@@ -676,22 +678,105 @@ async fn cmd_logs(cfg: &Config, args: &[String]) -> Result<()> {
         i += 1;
     }
     let Some(raw_id) = id_arg else {
-        ui::usage_error("expected: atock logs <id>", None);
+        ui::usage_error("expected: atock logs [-f] <id> [--on <host>]", None);
     };
     let id: u64 = raw_id.trim_start_matches('#').parse()?;
 
     let (base, auth) = resolve_host_api(cfg, on_host.as_deref())?;
     let client = http_client();
-    let mut req = client.get(format!("{base}/v1/tasks/{id}/logs"));
-    if let Some(tok) = auth {
-        req = req.bearer_auth(tok);
+
+    if !follow {
+        let mut req = client.get(format!("{base}/v1/tasks/{id}/logs"));
+        if let Some(tok) = auth {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("{txt}");
+        }
+        print!("{}", resp.text().await?);
+        return Ok(());
     }
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        let txt = resp.text().await.unwrap_or_default();
-        bail!("{txt}");
+
+    // Follow mode (`-f`): print a clean header, then stream raw bytes (preserving full ANSI colors)
+    // until the task finishes or Ctrl-C is pressed.
+    let mut info_req = client.get(format!("{base}/v1/tasks/{id}"));
+    if let Some(ref tok) = auth {
+        info_req = info_req.bearer_auth(tok);
     }
-    print!("{}", resp.text().await?);
+    if let Ok(task) = send_json::<Task>(info_req).await {
+        eprintln!(
+            "{} {}  {}  {}",
+            ui::err_cyan(&format!("#{id}")),
+            task.display_name(),
+            ui::err_dim(&format!("[{} on {}]", task.category, task.host)),
+            ui::err_dim(&ui::display_path(&task.cwd))
+        );
+        eprintln!("{}", ui::err_dim(&"─".repeat(64)));
+    }
+
+    use std::io::Write;
+    let mut printed_bytes: usize = 0;
+    let mut stdout = std::io::stdout();
+
+    loop {
+        let mut req = client.get(format!("{base}/v1/tasks/{id}/logs"));
+        if let Some(ref tok) = auth {
+            req = req.bearer_auth(tok);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    // Ignore placeholder string if file doesn't exist yet
+                    if bytes.as_ref() != b"(no output yet)\n"
+                        && bytes.as_ref() != b"(no log captured for this task)\n"
+                        && bytes.len() > printed_bytes
+                    {
+                        let _ = stdout.write_all(&bytes[printed_bytes..]);
+                        let _ = stdout.flush();
+                        printed_bytes = bytes.len();
+                    }
+                }
+            }
+        }
+
+        // Check if task reached a terminal state
+        let mut st_req = client.get(format!("{base}/v1/tasks/{id}"));
+        if let Some(ref tok) = auth {
+            st_req = st_req.bearer_auth(tok);
+        }
+        if let Ok(task) = send_json::<Task>(st_req).await {
+            if task.state.is_terminal() {
+                // One final flush of any trailing bytes
+                let mut final_req = client.get(format!("{base}/v1/tasks/{id}/logs"));
+                if let Some(ref tok) = auth {
+                    final_req = final_req.bearer_auth(tok);
+                }
+                if let Ok(resp) = final_req.send().await {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.as_ref() != b"(no output yet)\n"
+                            && bytes.as_ref() != b"(no log captured for this task)\n"
+                            && bytes.len() > printed_bytes
+                        {
+                            let _ = stdout.write_all(&bytes[printed_bytes..]);
+                            let _ = stdout.flush();
+                        }
+                    }
+                }
+                eprintln!(
+                    "\n{} #{} {:?} (exit {})",
+                    ui::err_dim("atock:"),
+                    task.id,
+                    task.state,
+                    task.exit_code.unwrap_or(0)
+                );
+                break;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     Ok(())
 }
 
@@ -1028,6 +1113,7 @@ fn print_root_help() {
         ("--after <id[,id...]>", "run strictly after listed task IDs complete"),
         ("--before <id[,id...]>", "run strictly before listed queued task IDs"),
         ("--on <host>", "run on another configured device (e.g. remote, hub)"),
+        ("--agent, -a <name>", "agent identifier (auto-detected locally; pass when SSHing directly)"),
         ("--bg, -bg", "submit detached to daemon (view output via `atock logs`)"),
         ("--quiet, -q", "suppress waiting status line on stderr"),
         ("--json", "emit machine-readable JSON output (for agents/scripts)"),
