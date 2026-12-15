@@ -1,0 +1,7 @@
+/target
+/macos/AtockBar/.build
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.sock

@@ -1,0 +1,171 @@
+use crate::state::DaemonState;
+use atock_core::config::PeerConfig;
+use atock_core::model::HostSnapshot;
+use futures_util::StreamExt;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+
+pub fn spawn_peer_supervisors(state: Arc<DaemonState>) {
+    for (name, pcfg) in state.config.peers.clone() {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            peer_loop(st, name, pcfg).await;
+        });
+    }
+}
+
+async fn peer_loop(state: Arc<DaemonState>, name: String, pcfg: PeerConfig) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut backoff_secs = 2u64;
+
+    loop {
+        let mut connected = false;
+
+        // 1. Try direct HTTP/SSE over Tailscale / LAN first
+        if let Some(ref direct) = pcfg.direct {
+            let base = direct.trim_end_matches('/');
+            if stream_peer_sse(&state, &client, &name, &pcfg, base, "direct")
+                .await
+                .is_ok()
+            {
+                connected = true;
+            }
+        }
+
+        // 2. Fallback to automatic SSH local port-forward tunnel
+        if !connected {
+            if let Some(ref ssh_target) = pcfg.ssh {
+                if let Some((local_port, mut tunnel)) =
+                    open_ssh_tunnel(ssh_target, pcfg.remote_port).await
+                {
+                    let base = format!("http://127.0.0.1:{local_port}");
+                    if stream_peer_sse(&state, &client, &name, &pcfg, &base, "ssh")
+                        .await
+                        .is_ok()
+                    {
+                        connected = true;
+                    }
+                    let _ = tunnel.kill().await;
+                    let _ = tunnel.wait().await;
+                }
+            }
+        }
+
+        if connected {
+            backoff_secs = 2;
+        } else {
+            state.mark_peer_offline(&name).await;
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(30);
+        }
+    }
+}
+
+async fn stream_peer_sse(
+    state: &Arc<DaemonState>,
+    client: &reqwest::Client,
+    name: &str,
+    pcfg: &PeerConfig,
+    base_url: &str,
+    transport: &str,
+) -> Result<(), ()> {
+    let url = format!("{base_url}/v1/events");
+    let resp = client
+        .get(&url)
+        .bearer_auth(&state.token)
+        .header("Accept", "text/event-stream")
+        .send()
+        .await
+        .map_err(|_| ())?;
+
+    if !resp.status().is_success() {
+        return Err(());
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut got_any = false;
+
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            break;
+        };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(idx) = buf.find("\n\n") {
+            let frame = buf[..idx].to_string();
+            buf = buf[idx + 2..].to_string();
+            for line in frame.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    if let Ok(mut snap) = serde_json::from_str::<HostSnapshot>(data.trim()) {
+                        snap.online = true;
+                        snap.transport = Some(transport.to_string());
+                        if snap.label.is_none() {
+                            snap.label = pcfg.label.clone();
+                        }
+                        if snap.tags.is_empty() {
+                            snap.tags = pcfg.tags.clone();
+                        }
+                        state.update_peer_snapshot(name, snap).await;
+                        got_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if got_any { Ok(()) } else { Err(()) }
+}
+
+async fn open_ssh_tunnel(ssh_target: &str, remote_port: u16) -> Option<(u16, Child)> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let local_port = listener.local_addr().ok()?.port();
+    drop(listener);
+
+    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=3",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-N",
+            "-L",
+            &forward,
+            ssh_target,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Wait briefly until the tunnel accepts local TCP connections
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return None;
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .is_ok()
+        {
+            return Some((local_port, child));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    None
+}

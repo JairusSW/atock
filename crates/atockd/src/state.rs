@@ -1,0 +1,1006 @@
+use crate::db::Db;
+use crate::sys;
+use anyhow::{Result, bail};
+use atock_core::command_signature;
+use atock_core::config::{Config, normalize_category};
+use atock_core::model::{
+    ClusterSnapshot, EtaSource, ExecutionMode, HostSnapshot, HostVitals, PauseState, Priority,
+    StallInfo, Task, TaskSpec, TaskState,
+};
+use atock_core::protocol::DaemonExecMsg;
+use atock_core::scheduler::{SchedulerContext, decide_dispatch, simulate};
+use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Notify, broadcast, mpsc};
+
+#[derive(Debug, Clone)]
+struct StallTracker {
+    last_cpu_time_ms: u64,
+    last_progress_at: DateTime<Utc>,
+    last_heartbeat_at: DateTime<Utc>,
+    last_sample_at: DateTime<Utc>,
+    stalled_since: Option<DateTime<Utc>>,
+}
+
+struct Inner {
+    next_id: u64,
+    running: Vec<Task>,
+    queued: Vec<Task>,
+    recent: Vec<Task>,
+    terminal_states: HashMap<u64, TaskState>,
+    last_project_by_cat: HashMap<String, String>,
+    last_task_ended_at: Option<DateTime<Utc>>,
+    pause: PauseState,
+    vitals: HostVitals,
+    recovered_on_boot: usize,
+    /// Channels back to connected `ClientExec` CLI processes.
+    client_channels: HashMap<u64, mpsc::UnboundedSender<DaemonExecMsg>>,
+    /// Stall tracking state per running task.
+    stall_trackers: HashMap<u64, StallTracker>,
+    /// Live snapshots of configured peers.
+    peers: BTreeMap<String, HostSnapshot>,
+}
+
+pub struct DaemonState {
+    pub config: Config,
+    pub boot_id: String,
+    pub token: String,
+    pub db: Db,
+    inner: Mutex<Inner>,
+    pub local_tx: broadcast::Sender<HostSnapshot>,
+    pub cluster_tx: broadcast::Sender<ClusterSnapshot>,
+    pub wake_notify: Notify,
+}
+
+impl DaemonState {
+    pub fn init(config: Config) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&config.host.log_dir)?;
+        let token = config.load_or_create_token()?;
+        let db = Db::open(&config.host.db_path)?;
+        let boot_id = sys::current_boot_id();
+
+        let active = db.load_active_tasks()?;
+        let mut recent = db.load_recent_terminal(30)?;
+        let pause = db.get_pause();
+        let last_task_ended_at = db.get_last_ended();
+        let mut terminal_states: HashMap<u64, TaskState> = db
+            .load_recent_terminal_states(500)?
+            .into_iter()
+            .collect();
+
+        let mut running = Vec::new();
+        let mut queued = Vec::new();
+        let mut stall_trackers = HashMap::new();
+        let mut recovered_on_boot = 0usize;
+        let now = Utc::now();
+
+        // Reboot & crash recovery: detect any task left locked from a prior boot or dead PID!
+        for mut task in active {
+            if task.boot_id != boot_id {
+                task.state = TaskState::Interrupted;
+                task.ended_at = Some(now);
+                task.status_note = Some("recovered after unexpected shutdown/reboot".to_string());
+                let _ = db.upsert_task(&task);
+                terminal_states.insert(task.id, TaskState::Interrupted);
+                recent.insert(0, task);
+                recovered_on_boot += 1;
+                continue;
+            }
+
+            match task.state {
+                TaskState::Running => {
+                    let alive = task
+                        .child_pid
+                        .map(|p| sys::pid_is_alive(p, task.child_start_time))
+                        .unwrap_or(false)
+                        || task.child_pgid.map(sys::pgid_is_alive).unwrap_or(false);
+                    if alive {
+                        stall_trackers.insert(
+                            task.id,
+                            StallTracker {
+                                last_cpu_time_ms: 0,
+                                last_progress_at: now,
+                                last_heartbeat_at: now,
+                                last_sample_at: now,
+                                stalled_since: None,
+                            },
+                        );
+                        running.push(task);
+                    } else {
+                        task.state = TaskState::Interrupted;
+                        task.ended_at = Some(now);
+                        task.status_note =
+                            Some("recovered after unexpected process exit".to_string());
+                        let _ = db.upsert_task(&task);
+                        terminal_states.insert(task.id, TaskState::Interrupted);
+                        recent.insert(0, task);
+                        recovered_on_boot += 1;
+                    }
+                }
+                TaskState::Queued => {
+                    // ClientExec tasks cannot survive a daemon restart because their Unix socket died
+                    if task.mode == ExecutionMode::ClientExec {
+                        task.state = TaskState::Cancelled;
+                        task.ended_at = Some(now);
+                        task.status_note = Some("client disconnected before start".to_string());
+                        let _ = db.upsert_task(&task);
+                        terminal_states.insert(task.id, TaskState::Cancelled);
+                        recent.insert(0, task);
+                        recovered_on_boot += 1;
+                    } else {
+                        queued.push(task);
+                    }
+                }
+                _ => {}
+            }
+        }
+        recent.truncate(30);
+
+        let next_id = db.next_task_id()?;
+        let mut peers = BTreeMap::new();
+        for (name, pcfg) in &config.peers {
+            peers.insert(
+                name.clone(),
+                offline_peer_snapshot(name, pcfg.label.clone(), pcfg.tags.clone()),
+            );
+        }
+
+        let (local_tx, _) = broadcast::channel(64);
+        let (cluster_tx, _) = broadcast::channel(64);
+        let vitals = sys::sample_host_vitals(false);
+
+        let state = Arc::new(Self {
+            config,
+            boot_id,
+            token,
+            db,
+            inner: Mutex::new(Inner {
+                next_id,
+                running,
+                queued,
+                recent,
+                terminal_states,
+                last_project_by_cat: HashMap::new(),
+                last_task_ended_at,
+                pause,
+                vitals,
+                recovered_on_boot,
+                client_channels: HashMap::new(),
+                stall_trackers,
+                peers,
+            }),
+            local_tx,
+            cluster_tx,
+            wake_notify: Notify::new(),
+        });
+
+        Ok(state)
+    }
+
+    pub async fn enqueue_client_exec(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        tx: mpsc::UnboundedSender<DaemonExecMsg>,
+    ) -> Result<(u64, String)> {
+        let (task_id, token, pos, wait_secs, blocked_by, cooldown_secs) = {
+            let mut inner = self.inner.lock().await;
+            let task = self.build_task(&mut inner, spec);
+            let task_id = task.id;
+            let token = task.token.clone();
+            let cooldown_secs = task.cooldown_secs;
+            self.db.upsert_task(&task)?;
+            inner.queued.push(task);
+            inner.client_channels.insert(task_id, tx.clone());
+            let snap = self.make_local_snapshot_locked(&inner);
+            let qest = snap.queued_estimates.get(&task_id);
+            let pos = qest.map(|e| e.position).unwrap_or(inner.queued.len());
+            let wait_secs = qest.map(|e| e.wait_secs).unwrap_or(0);
+            let blocked_by = qest.and_then(|e| e.blocked_by.clone());
+            (task_id, token, pos, wait_secs, blocked_by, cooldown_secs)
+        };
+
+        let _ = tx.send(DaemonExecMsg::Queued {
+            task_id,
+            token: token.clone(),
+            position: pos,
+            wait_secs,
+            blocked_by,
+            cooldown_secs,
+        });
+
+        self.schedule_and_broadcast().await;
+        Ok((task_id, token))
+    }
+
+    pub async fn enqueue_bg(self: &Arc<Self>, mut spec: TaskSpec) -> Result<(Task, usize, u64)> {
+        spec.mode = ExecutionMode::DaemonBg;
+        let (task, pos, wait_secs) = {
+            let mut inner = self.inner.lock().await;
+            let mut task = self.build_task(&mut inner, spec);
+            let log_path = self.config.host.log_dir.join(format!("task-{}.log", task.id));
+            task.log_path = Some(log_path.to_string_lossy().to_string());
+            self.db.upsert_task(&task)?;
+            let task_id = task.id;
+            let task_clone = task.clone();
+            inner.queued.push(task);
+            let snap = self.make_local_snapshot_locked(&inner);
+            let qest = snap.queued_estimates.get(&task_id);
+            let pos = qest.map(|e| e.position).unwrap_or(inner.queued.len());
+            let wait_secs = qest.map(|e| e.wait_secs).unwrap_or(0);
+            (task_clone, pos, wait_secs)
+        };
+        self.schedule_and_broadcast().await;
+        Ok((task, pos, wait_secs))
+    }
+
+    fn build_task(&self, inner: &mut Inner, spec: TaskSpec) -> Task {
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let category = normalize_category(&spec.category);
+        let rule = self.config.category_rule(&category);
+        let signature = command_signature(&spec.command);
+        let project_key = spec.git_root.as_deref().unwrap_or(&spec.cwd);
+
+        let (est_duration_secs, eta_source) = if let Some(hint) = spec.eta_hint_secs {
+            (hint.max(1), EtaSource::Explicit)
+        } else if let Some(hist) = self.db.learn_eta_secs(&category, &signature, project_key) {
+            (hist, EtaSource::History)
+        } else {
+            (self.config.defaults.fallback_eta_secs.max(1), EtaSource::Default)
+        };
+
+        let cooldown_secs = spec
+            .cooldown_secs
+            .unwrap_or_else(|| rule.cooldown_secs.max(self.config.defaults.cooldown_secs));
+        let stall_timeout_secs = spec
+            .stall_timeout_secs
+            .or(rule.stall_timeout_secs)
+            .unwrap_or(self.config.host.stall_timeout_secs);
+
+        Task {
+            id,
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            host: self.config.host.name.clone(),
+            command: spec.command,
+            signature,
+            cwd: spec.cwd,
+            git_root: spec.git_root,
+            category,
+            priority: spec.priority,
+            description: spec.description,
+            resources: spec.resources,
+            after: spec.after,
+            mode: spec.mode,
+            state: TaskState::Queued,
+            est_duration_secs,
+            eta_source,
+            cooldown_secs,
+            stall_timeout_secs,
+            agent: spec.agent,
+            enqueued_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            exit_code: None,
+            status_note: None,
+            client_pid: spec.client_pid,
+            child_pid: None,
+            child_pgid: None,
+            child_start_time: None,
+            boot_id: self.boot_id.clone(),
+            log_path: None,
+            cpu_pct: None,
+            rss_mb: None,
+            stall: None,
+        }
+    }
+
+    pub async fn mark_client_started(
+        self: &Arc<Self>,
+        task_id: u64,
+        child_pid: u32,
+        child_pgid: u32,
+        child_start_time: Option<u64>,
+    ) {
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(t) = inner.running.iter_mut().find(|t| t.id == task_id) {
+                t.child_pid = Some(child_pid);
+                t.child_pgid = Some(child_pgid);
+                t.child_start_time =
+                    child_start_time.or_else(|| sys::process_start_time(child_pid));
+                let _ = self.db.upsert_task(t);
+            }
+            if let Some(st) = inner.stall_trackers.get_mut(&task_id) {
+                st.last_heartbeat_at = Utc::now();
+                st.last_progress_at = Utc::now();
+            }
+        }
+        self.broadcast_snapshots().await;
+    }
+
+    pub async fn record_heartbeat(&self, task_id: u64) {
+        let mut inner = self.inner.lock().await;
+        if let Some(st) = inner.stall_trackers.get_mut(&task_id) {
+            st.last_heartbeat_at = Utc::now();
+        }
+    }
+
+    pub async fn mark_finished(self: &Arc<Self>, task_id: u64, exit_code: i32, note: Option<String>) {
+        self.record_finished(task_id, exit_code, note).await;
+        self.schedule_and_broadcast().await;
+    }
+
+    async fn record_finished(&self, task_id: u64, exit_code: i32, note: Option<String>) {
+        let mut inner = self.inner.lock().await;
+        if let Some(idx) = inner.running.iter().position(|t| t.id == task_id) {
+            let mut t = inner.running.remove(idx);
+            let now = Utc::now();
+            t.ended_at = Some(now);
+            t.exit_code = Some(exit_code);
+            t.state = if exit_code == 0 {
+                TaskState::Completed
+            } else {
+                TaskState::Failed
+            };
+            if note.is_some() {
+                t.status_note = note;
+            }
+            let _ = self.db.upsert_task(&t);
+            inner.terminal_states.insert(t.id, t.state);
+            inner.last_task_ended_at = Some(now);
+            let _ = self.db.set_last_ended(now);
+            inner.recent.insert(0, t);
+            inner.recent.truncate(30);
+        }
+        inner.client_channels.remove(&task_id);
+        inner.stall_trackers.remove(&task_id);
+    }
+
+    pub async fn handle_client_disconnect(self: &Arc<Self>, task_id: u64) {
+        let mut need_schedule = false;
+        {
+            let mut inner = self.inner.lock().await;
+            inner.client_channels.remove(&task_id);
+            // If still queued, cancel immediately
+            if let Some(idx) = inner.queued.iter().position(|t| t.id == task_id) {
+                let mut t = inner.queued.remove(idx);
+                t.state = TaskState::Cancelled;
+                t.ended_at = Some(Utc::now());
+                t.status_note = Some("client disconnected while queued".to_string());
+                let _ = self.db.upsert_task(&t);
+                inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                inner.recent.insert(0, t);
+                inner.recent.truncate(30);
+                need_schedule = true;
+            } else if let Some(idx) = inner.running.iter().position(|t| t.id == task_id) {
+                // If running, check if child process group is actually dead before releasing!
+                let alive = inner.running[idx]
+                    .child_pgid
+                    .map(sys::pgid_is_alive)
+                    .unwrap_or(false)
+                    || inner.running[idx]
+                        .child_pid
+                        .map(|p| sys::pid_is_alive(p, inner.running[idx].child_start_time))
+                        .unwrap_or(false);
+                if !alive {
+                    let mut t = inner.running.remove(idx);
+                    let now = Utc::now();
+                    t.state = TaskState::Interrupted;
+                    t.ended_at = Some(now);
+                    t.status_note = Some("client exited unexpectedly".to_string());
+                    let _ = self.db.upsert_task(&t);
+                    inner.terminal_states.insert(t.id, TaskState::Interrupted);
+                    inner.last_task_ended_at = Some(now);
+                    let _ = self.db.set_last_ended(now);
+                    inner.recent.insert(0, t);
+                    inner.recent.truncate(30);
+                    inner.stall_trackers.remove(&task_id);
+                    need_schedule = true;
+                } else {
+                    inner.running[idx].status_note =
+                        Some("wrapper exited; waiting for orphaned child group".to_string());
+                    let _ = self.db.upsert_task(&inner.running[idx]);
+                }
+            }
+        }
+        if need_schedule {
+            self.schedule_and_broadcast().await;
+        } else {
+            self.broadcast_snapshots().await;
+        }
+    }
+
+    pub async fn set_priority(self: &Arc<Self>, task_id: u64, priority: Priority) -> Result<Task> {
+        let updated = {
+            let mut inner = self.inner.lock().await;
+            let Some(t) = inner.queued.iter_mut().find(|t| t.id == task_id) else {
+                bail!("task #{task_id} is not in the queue");
+            };
+            t.priority = priority;
+            self.db.upsert_task(t)?;
+            t.clone()
+        };
+        self.schedule_and_broadcast().await;
+        Ok(updated)
+    }
+
+    /// Re-order queued tasks into the desired order by adjusting their priorities.
+    /// Never kills or interrupts running tasks.
+    pub async fn reorder_queue(self: &Arc<Self>, desired_ids: &[u64]) -> Result<Vec<Task>> {
+        let updated = {
+            let mut inner = self.inner.lock().await;
+            if inner.queued.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Build ordered list: tasks in `desired_ids` first, followed by any remaining queued tasks
+            let mut ordered: Vec<Task> = Vec::with_capacity(inner.queued.len());
+            let mut remaining = std::mem::take(&mut inner.queued);
+            for &id in desired_ids {
+                if let Some(pos) = remaining.iter().position(|t| t.id == id) {
+                    ordered.push(remaining.remove(pos));
+                }
+            }
+            ordered.extend(remaining);
+
+            // Assign strictly descending priorities (spaced by 3 when small, 1 when large)
+            // so the dragged order is strictly honored without disturbing running work.
+            let n = ordered.len();
+            let step: i32 = if n <= 20 { 3 } else { 1 };
+            let top: i32 = 90;
+            for (idx, task) in ordered.iter_mut().enumerate() {
+                let p = (top - (idx as i32) * step).clamp(11, 95) as u8;
+                task.priority = Priority(p);
+                let _ = self.db.upsert_task(task);
+            }
+
+            let out = ordered.clone();
+            inner.queued = ordered;
+            out
+        };
+        self.schedule_and_broadcast().await;
+        Ok(updated)
+    }
+
+    pub async fn cancel_task(
+        self: &Arc<Self>,
+        task_id: u64,
+        force: bool,
+        reason: Option<String>,
+    ) -> Result<Task> {
+        let note = reason.unwrap_or_else(|| "cancelled by user".to_string());
+        let cancelled = {
+            let mut inner = self.inner.lock().await;
+            if let Some(idx) = inner.queued.iter().position(|t| t.id == task_id) {
+                let mut t = inner.queued.remove(idx);
+                t.state = TaskState::Cancelled;
+                t.ended_at = Some(Utc::now());
+                t.status_note = Some(note.clone());
+                self.db.upsert_task(&t)?;
+                inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                if let Some(ch) = inner.client_channels.remove(&task_id) {
+                    let _ = ch.send(DaemonExecMsg::Cancelled {
+                        task_id,
+                        reason: note,
+                    });
+                }
+                inner.recent.insert(0, t.clone());
+                inner.recent.truncate(30);
+                t
+            } else if let Some(t) = inner.running.iter_mut().find(|t| t.id == task_id) {
+                if !force {
+                    bail!(
+                        "task #{task_id} is currently running; pass --force to send SIGTERM"
+                    );
+                }
+                if let Some(pgid) = t.child_pgid.or(t.child_pid) {
+                    sys::signal_process_group(pgid, libc::SIGTERM);
+                }
+                t.status_note = Some(format!("SIGTERM sent ({note})"));
+                let _ = self.db.upsert_task(t);
+                t.clone()
+            } else {
+                bail!("task #{task_id} not found");
+            }
+        };
+        self.schedule_and_broadcast().await;
+        Ok(cancelled)
+    }
+
+    pub async fn set_paused(self: &Arc<Self>, paused: bool, reason: Option<String>) -> Result<PauseState> {
+        let st = PauseState {
+            paused,
+            reason: if paused { reason } else { None },
+            since: if paused { Some(Utc::now()) } else { None },
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.pause = st.clone();
+            self.db.set_pause(&st)?;
+        }
+        self.schedule_and_broadcast().await;
+        Ok(st)
+    }
+
+    pub async fn get_task(&self, id: u64) -> Result<Option<Task>> {
+        {
+            let inner = self.inner.lock().await;
+            if let Some(t) = inner.running.iter().find(|t| t.id == id) {
+                return Ok(Some(t.clone()));
+            }
+            if let Some(t) = inner.queued.iter().find(|t| t.id == id) {
+                return Ok(Some(t.clone()));
+            }
+            if let Some(t) = inner.recent.iter().find(|t| t.id == id) {
+                return Ok(Some(t.clone()));
+            }
+        }
+        self.db.get_task(id)
+    }
+
+    pub async fn update_peer_snapshot(&self, name: &str, snap: HostSnapshot) {
+        {
+            let mut inner = self.inner.lock().await;
+            inner.peers.insert(name.to_string(), snap);
+        }
+        self.broadcast_cluster_only().await;
+    }
+
+    pub async fn mark_peer_offline(&self, name: &str) {
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(existing) = inner.peers.get_mut(name) {
+                existing.online = false;
+                existing.transport = None;
+            }
+        }
+        self.broadcast_cluster_only().await;
+    }
+
+    pub async fn local_snapshot(&self) -> HostSnapshot {
+        let inner = self.inner.lock().await;
+        self.make_local_snapshot_locked(&inner)
+    }
+
+    pub async fn cluster_snapshot(&self) -> ClusterSnapshot {
+        let inner = self.inner.lock().await;
+        self.make_cluster_snapshot_locked(&inner)
+    }
+
+    fn make_local_snapshot_locked(&self, inner: &Inner) -> HostSnapshot {
+        let now = Utc::now();
+        let ctx = SchedulerContext {
+            config: &self.config,
+            now,
+            paused: inner.pause.paused,
+            last_task_ended_at: inner.last_task_ended_at,
+            last_project_by_cat: &inner.last_project_by_cat,
+            terminal_states: &inner.terminal_states,
+        };
+        let sim = simulate(&inner.running, &inner.queued, &ctx);
+        let cpu_slots = self.config.host.cpu_slots.max(1);
+        let used_slots: u32 = inner
+            .running
+            .iter()
+            .map(|t| {
+                let r = self.config.category_rule(&t.category);
+                if r.exclusive {
+                    cpu_slots
+                } else {
+                    r.slot_cost.min(cpu_slots)
+                }
+            })
+            .sum();
+
+        // Sort queued by simulated execution order so CLI and UI always show actual dispatch order!
+        let mut ordered_queued = inner.queued.clone();
+        ordered_queued.sort_by_key(|t| {
+            sim.queued_estimates
+                .get(&t.id)
+                .map(|e| e.position)
+                .unwrap_or(usize::MAX)
+        });
+
+        HostSnapshot {
+            host: self.config.host.name.clone(),
+            label: None,
+            tags: self.config.host.tags.clone(),
+            online: true,
+            transport: Some("local".to_string()),
+            updated_at: now,
+            boot_id: self.boot_id.clone(),
+            cpu_slots,
+            used_slots,
+            pause: inner.pause.clone(),
+            vitals: Some(inner.vitals.clone()),
+            running: inner.running.clone(),
+            running_estimates: sim.running_estimates,
+            queued: ordered_queued,
+            queued_estimates: sim.queued_estimates,
+            recent: inner.recent.iter().take(10).cloned().collect(),
+            next_slot_eta: sim.next_slot_eta,
+            headline_wait_secs: sim.headline_wait_secs,
+            cooldown_remaining_secs: sim.cooldown_remaining_secs,
+            recovered_on_boot: inner.recovered_on_boot,
+        }
+    }
+
+    fn make_cluster_snapshot_locked(&self, inner: &Inner) -> ClusterSnapshot {
+        let local = self.make_local_snapshot_locked(inner);
+        let mut hosts = vec![local];
+        for peer in inner.peers.values() {
+            hosts.push(peer.clone());
+        }
+        ClusterSnapshot {
+            local_host: self.config.host.name.clone(),
+            generated_at: Utc::now(),
+            hosts,
+        }
+    }
+
+    pub async fn schedule_and_broadcast(self: &Arc<Self>) {
+        let mut bg_to_spawn: Vec<Task> = Vec::new();
+        let wake_in: Option<u64>;
+
+        {
+            let mut inner = self.inner.lock().await;
+            let now = Utc::now();
+            let ctx = SchedulerContext {
+                config: &self.config,
+                now,
+                paused: inner.pause.paused,
+                last_task_ended_at: inner.last_task_ended_at,
+                last_project_by_cat: &inner.last_project_by_cat,
+                terminal_states: &inner.terminal_states,
+            };
+            let decision = decide_dispatch(&inner.running, &inner.queued, &ctx);
+            wake_in = decision.next_wake_in_secs;
+
+            // Cancel tasks whose `--after` dependency failed
+            for (tid, reason) in decision.to_cancel_failed_dep {
+                if let Some(idx) = inner.queued.iter().position(|t| t.id == tid) {
+                    let mut t = inner.queued.remove(idx);
+                    t.state = TaskState::Cancelled;
+                    t.ended_at = Some(now);
+                    t.status_note = Some(reason.clone());
+                    let _ = self.db.upsert_task(&t);
+                    inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                    if let Some(ch) = inner.client_channels.remove(&tid) {
+                        let _ = ch.send(DaemonExecMsg::Cancelled {
+                            task_id: tid,
+                            reason,
+                        });
+                    }
+                    inner.recent.insert(0, t);
+                    inner.recent.truncate(30);
+                }
+            }
+
+            // Start granted tasks
+            for tid in decision.to_start {
+                if let Some(idx) = inner.queued.iter().position(|t| t.id == tid) {
+                    let mut t = inner.queued.remove(idx);
+                    t.state = TaskState::Running;
+                    t.started_at = Some(now);
+                    let _ = self.db.upsert_task(&t);
+                    inner
+                        .last_project_by_cat
+                        .insert(t.category.clone(), t.project_key().to_string());
+                    inner.stall_trackers.insert(
+                        t.id,
+                        StallTracker {
+                            last_cpu_time_ms: 0,
+                            last_progress_at: now,
+                            last_heartbeat_at: now,
+                            last_sample_at: now,
+                            stalled_since: None,
+                        },
+                    );
+                    if t.mode == ExecutionMode::ClientExec {
+                        if let Some(ch) = inner.client_channels.get(&tid) {
+                            let _ = ch.send(DaemonExecMsg::Grant {
+                                task_id: t.id,
+                                token: t.token.clone(),
+                            });
+                        }
+                    } else {
+                        bg_to_spawn.push(t.clone());
+                    }
+                    inner.running.push(t);
+                }
+            }
+
+            // Push fresh queue position & ETA updates to waiting CLI clients
+            let snap = self.make_local_snapshot_locked(&inner);
+            for (tid, est) in &snap.queued_estimates {
+                if let Some(ch) = inner.client_channels.get(tid) {
+                    let _ = ch.send(DaemonExecMsg::QueueUpdate {
+                        task_id: *tid,
+                        position: est.position,
+                        wait_secs: est.wait_secs,
+                        blocked_by: est.blocked_by.clone(),
+                    });
+                }
+            }
+        }
+
+        // Spawn background (`-bg`) tasks outside the lock
+        for task in bg_to_spawn {
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                spawn_bg_task(state, task).await;
+            });
+        }
+
+        // Schedule cooldown wake timer via wake_notify (avoids recursive async Send cycle)
+        if let Some(secs) = wake_in {
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                state.wake_notify.notify_one();
+            });
+        }
+
+        self.broadcast_snapshots().await;
+    }
+
+    pub async fn broadcast_snapshots(&self) {
+        let (local, cluster) = {
+            let inner = self.inner.lock().await;
+            (
+                self.make_local_snapshot_locked(&inner),
+                self.make_cluster_snapshot_locked(&inner),
+            )
+        };
+        let _ = self.local_tx.send(local);
+        let _ = self.cluster_tx.send(cluster);
+    }
+
+    async fn broadcast_cluster_only(&self) {
+        let cluster = self.cluster_snapshot().await;
+        let _ = self.cluster_tx.send(cluster);
+    }
+
+    /// Periodic maintenance tick: orphan reaping, stall detection, lightweight host vitals.
+    pub async fn maintenance_tick(self: &Arc<Self>) {
+        let mut finished_orphans: Vec<u64> = Vec::new();
+        let mut changed = false;
+
+        {
+            let mut inner = self.inner.lock().await;
+            let now = Utc::now();
+            let quiet = inner
+                .running
+                .iter()
+                .any(|t| self.config.category_rule(&t.category).quiet_telemetry);
+
+            inner.vitals = sys::sample_host_vitals(quiet);
+
+            let Inner {
+                running,
+                client_channels,
+                stall_trackers,
+                ..
+            } = &mut *inner;
+
+            // Inspect each running task for orphan completion & stalls
+            for task in running.iter_mut() {
+                let has_client = client_channels.contains_key(&task.id);
+                let is_bg = task.mode == ExecutionMode::DaemonBg;
+
+                // 1. Check if orphaned process group finished
+                if !has_client && !is_bg {
+                    let alive = task
+                        .child_pgid
+                        .map(sys::pgid_is_alive)
+                        .unwrap_or(false)
+                        || task
+                            .child_pid
+                            .map(|p| sys::pid_is_alive(p, task.child_start_time))
+                            .unwrap_or(false);
+                    if !alive {
+                        finished_orphans.push(task.id);
+                        continue;
+                    }
+                }
+
+                // 2. Skip CPU/RSS process polling while quiet_telemetry benchmark runs
+                //    (unless stall detection is enabled and task has run > 30s without heartbeat/progress)
+                let started = task.started_at.unwrap_or(now);
+                let elapsed = (now - started).num_seconds().max(0) as u64;
+                let stall_limit = task.stall_timeout_secs;
+
+                let Some(tracker) = stall_trackers.get_mut(&task.id) else {
+                    continue;
+                };
+
+                if !quiet {
+                    if let Some(sample) = sys::sample_process_group(task.child_pgid, task.child_pid)
+                    {
+                        let _dt_ms = (now - tracker.last_sample_at).num_milliseconds().max(1) as f32;
+                        let delta_cpu_ms =
+                            sample.cpu_time_ms.saturating_sub(tracker.last_cpu_time_ms);
+
+                        #[cfg(target_os = "linux")]
+                        let cpu_pct = (delta_cpu_ms as f32 / _dt_ms) * 100.0;
+                        #[cfg(not(target_os = "linux"))]
+                        let cpu_pct = sample.cpu_pct;
+
+                        task.cpu_pct = Some((cpu_pct * 10.0).round() / 10.0);
+                        task.rss_mb = Some((sample.rss_mb * 10.0).round() / 10.0);
+
+                        if delta_cpu_ms > 5 || cpu_pct >= 0.5 {
+                            tracker.last_cpu_time_ms = sample.cpu_time_ms;
+                            tracker.last_progress_at = now;
+                            tracker.stalled_since = None;
+                        }
+                        tracker.last_sample_at = now;
+
+                        if stall_limit > 0 {
+                            let idle_secs =
+                                (now - tracker.last_progress_at).num_seconds().max(0) as u64;
+                            let stalled = sample.stopped || idle_secs >= stall_limit;
+                            let reason = if sample.stopped {
+                                Some("process stopped (SIGSTOP/T)".to_string())
+                            } else if idle_secs >= stall_limit {
+                                Some(format!("no CPU activity for {idle_secs}s"))
+                            } else {
+                                None
+                            };
+                            if stalled && tracker.stalled_since.is_none() {
+                                tracker.stalled_since = Some(now);
+                                changed = true;
+                            }
+                            let new_stall = if stalled {
+                                Some(StallInfo {
+                                    stalled: true,
+                                    stalled_since: tracker.stalled_since,
+                                    idle_secs,
+                                    reason,
+                                })
+                            } else {
+                                None
+                            };
+                            if task.stall.as_ref().map(|s| s.stalled)
+                                != new_stall.as_ref().map(|s| s.stalled)
+                            {
+                                changed = true;
+                            }
+                            task.stall = new_stall;
+                        }
+                    }
+                } else if stall_limit > 0 && elapsed >= stall_limit {
+                    // During quiet benchmarks, only check heartbeat liveness (zero external proc spawns)
+                    let hb_age = (now - tracker.last_heartbeat_at).num_seconds().max(0) as u64;
+                    if !is_bg && hb_age >= stall_limit.max(60) {
+                        if tracker.stalled_since.is_none() {
+                            tracker.stalled_since = Some(now);
+                            changed = true;
+                        }
+                        task.stall = Some(StallInfo {
+                            stalled: true,
+                            stalled_since: tracker.stalled_since,
+                            idle_secs: hb_age,
+                            reason: Some(format!("no client heartbeat for {hb_age}s")),
+                        });
+                    }
+                }
+            }
+        }
+
+        for oid in finished_orphans {
+            self.mark_finished(oid, 137, Some("orphaned child exited".to_string()))
+                .await;
+            changed = true;
+        }
+
+        // Always broadcast periodically when running or queued so ETAs & vitals stay fresh
+        let has_work = {
+            let inner = self.inner.lock().await;
+            !inner.running.is_empty() || !inner.queued.is_empty() || changed
+        };
+        if has_work {
+            self.broadcast_snapshots().await;
+        }
+    }
+}
+
+async fn spawn_bg_task(state: Arc<DaemonState>, task: Task) {
+    let log_path = task
+        .log_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.config.host.log_dir.join(format!("task-{}.log", task.id)));
+
+    let Ok(log_file) = std::fs::File::create(&log_path) else {
+        state
+            .record_finished(task.id, 127, Some("failed to create log file".to_string()))
+            .await;
+        state.wake_notify.notify_one();
+        return;
+    };
+    let Ok(log_err) = log_file.try_clone() else {
+        state
+            .record_finished(task.id, 127, Some("failed to clone log handle".to_string()))
+            .await;
+        state.wake_notify.notify_one();
+        return;
+    };
+
+    let Some((prog, args)) = task.command.split_first() else {
+        state
+            .record_finished(task.id, 127, Some("empty command".to_string()))
+            .await;
+        state.wake_notify.notify_one();
+        return;
+    };
+
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(args)
+        .current_dir(&task.cwd)
+        .env("ATOCK_TASK_ID", task.id.to_string())
+        .env("ATOCK_TOKEN", &task.token)
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err));
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(pid) = child.id() {
+                state
+                    .mark_client_started(task.id, pid, pid, sys::process_start_time(pid))
+                    .await;
+            }
+            let code = match child.wait().await {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(_) => 1,
+            };
+            state.record_finished(task.id, code, None).await;
+            state.wake_notify.notify_one();
+        }
+        Err(e) => {
+            state
+                .record_finished(task.id, 127, Some(format!("failed to spawn: {e}")))
+                .await;
+            state.wake_notify.notify_one();
+        }
+    }
+}
+
+fn offline_peer_snapshot(name: &str, label: Option<String>, tags: Vec<String>) -> HostSnapshot {
+    HostSnapshot {
+        host: name.to_string(),
+        label,
+        tags,
+        online: false,
+        transport: None,
+        updated_at: Utc::now(),
+        boot_id: String::new(),
+        cpu_slots: 0,
+        used_slots: 0,
+        pause: PauseState {
+            paused: false,
+            reason: None,
+            since: None,
+        },
+        vitals: None,
+        running: Vec::new(),
+        running_estimates: BTreeMap::new(),
+        queued: Vec::new(),
+        queued_estimates: BTreeMap::new(),
+        recent: Vec::new(),
+        next_slot_eta: BTreeMap::new(),
+        headline_wait_secs: 0,
+        cooldown_remaining_secs: 0,
+        recovered_on_boot: 0,
+    }
+}

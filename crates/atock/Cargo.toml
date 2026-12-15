@@ -1,0 +1,16 @@
+[package]
+name = "atock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+atock-core = { path = "../atock-core" }
+chrono.workspace = true
+dirs.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
