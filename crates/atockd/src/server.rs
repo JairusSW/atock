@@ -1,13 +1,14 @@
 use crate::state::DaemonState;
 use atock_core::protocol::{
-    ApiError, CancelRequest, ClientExecMsg, DaemonExecMsg, EtaQueryResponse, PauseRequest,
-    ReorderQueueRequest, SetPriorityRequest, SubmitBgRequest, SubmitBgResponse, TaskEtaRow,
+    ApiError, CancelRequest, ClientExecMsg, DaemonExecMsg, EditTaskRequest, EtaQueryResponse,
+    PauseRequest, ReorderQueueRequest, SetPriorityRequest, SubmitBgRequest, SubmitBgResponse,
+    TaskEtaRow,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -40,7 +41,8 @@ pub fn build_router(daemon: Arc<DaemonState>, require_auth: bool) -> Router {
         .route("/v1/cluster/events", get(events_cluster))
         .route("/v1/eta", get(get_eta))
         .route("/v1/tasks", post(submit_bg))
-        .route("/v1/tasks/{id}", get(get_task))
+        .route("/v1/tasks/{id}", get(get_task).patch(edit_task))
+        .route("/v1/tasks/{id}/edit", post(edit_task))
         .route("/v1/tasks/{id}/logs", get(get_task_logs))
         .route("/v1/tasks/{id}/priority", post(set_priority))
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
@@ -272,6 +274,21 @@ async fn get_task_logs(
         }
         Ok(None) => api_err(StatusCode::NOT_FOUND, "not_found", format!("task #{id} not found")),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()),
+    }
+}
+
+async fn edit_task(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<EditTaskRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    match st.daemon.edit_task(id, req).await {
+        Ok(t) => Json(t).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, "edit_error", e.to_string()),
     }
 }
 

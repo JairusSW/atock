@@ -93,6 +93,10 @@ pub struct TaskSpec {
     pub cooldown_secs: Option<u64>,
     pub resources: Vec<String>,
     pub after: Vec<u64>,
+    #[serde(default)]
+    pub before: Vec<u64>,
+    #[serde(default)]
+    pub exclusive_override: Option<bool>,
     pub mode: ExecutionMode,
     pub client_pid: Option<u32>,
     pub stall_timeout_secs: Option<u64>,
@@ -125,6 +129,8 @@ pub struct Task {
     pub description: Option<String>,
     pub resources: Vec<String>,
     pub after: Vec<u64>,
+    #[serde(default)]
+    pub exclusive_override: Option<bool>,
     pub mode: ExecutionMode,
     pub state: TaskState,
     pub est_duration_secs: u64,

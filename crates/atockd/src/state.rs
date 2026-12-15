@@ -7,7 +7,7 @@ use atock_core::model::{
     ClusterSnapshot, EtaSource, ExecutionMode, HostSnapshot, HostVitals, PauseState, Priority,
     StallInfo, Task, TaskSpec, TaskState,
 };
-use atock_core::protocol::DaemonExecMsg;
+use atock_core::protocol::{DaemonExecMsg, EditTaskRequest};
 use atock_core::scheduler::{SchedulerContext, decide_dispatch, simulate};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -238,6 +238,17 @@ impl DaemonState {
     fn build_task(&self, inner: &mut Inner, spec: TaskSpec) -> Task {
         let id = inner.next_id;
         inner.next_id += 1;
+
+        // Apply `--before <target_id>` by adding this new task's id to each target's `after` list
+        for target_id in &spec.before {
+            if let Some(target) = inner.queued.iter_mut().find(|t| t.id == *target_id) {
+                if !target.after.contains(&id) {
+                    target.after.push(id);
+                    let _ = self.db.upsert_task(target);
+                }
+            }
+        }
+
         let category = normalize_category(&spec.category);
         let rule = self.config.category_rule(&category);
         let signature = command_signature(&spec.command);
@@ -273,6 +284,7 @@ impl DaemonState {
             description: spec.description,
             resources: spec.resources,
             after: spec.after,
+            exclusive_override: spec.exclusive_override,
             mode: spec.mode,
             state: TaskState::Queued,
             est_duration_secs,
@@ -411,6 +423,71 @@ impl DaemonState {
         } else {
             self.broadcast_snapshots().await;
         }
+    }
+
+    /// Edit a queued or running task in-place without killing/restarting it.
+    pub async fn edit_task(self: &Arc<Self>, task_id: u64, req: EditTaskRequest) -> Result<Task> {
+        let updated = {
+            let mut inner = self.inner.lock().await;
+            let task_opt = inner
+                .queued
+                .iter_mut()
+                .find(|t| t.id == task_id)
+                .or_else(|| inner.running.iter_mut().find(|t| t.id == task_id));
+
+            let Some(t) = task_opt else {
+                bail!("task #{task_id} is not active (running or queued)");
+            };
+            let is_running = t.state == TaskState::Running;
+
+            if let Some(desc) = req.description {
+                t.description = if desc.trim().is_empty() {
+                    None
+                } else {
+                    Some(desc)
+                };
+            }
+            if let Some(cat) = req.category {
+                t.category = normalize_category(&cat);
+            }
+            if let Some(prio) = req.priority {
+                t.priority = prio;
+                t.manual_order = None;
+            }
+            if let Some(eta) = req.eta_secs {
+                t.est_duration_secs = eta.max(1);
+                t.eta_source = EtaSource::Explicit;
+            }
+            if let Some(cd) = req.cooldown_secs {
+                t.cooldown_secs = cd;
+            }
+            if let Some(stall) = req.stall_timeout_secs {
+                t.stall_timeout_secs = stall;
+                if stall == 0 {
+                    t.stall = None;
+                }
+            }
+            if let Some(ex) = req.exclusive {
+                t.exclusive_override = Some(ex);
+            }
+            if let Some(after) = req.after {
+                if is_running {
+                    bail!("cannot change --after dependencies on an already-running task");
+                }
+                if after.contains(&task_id) {
+                    bail!("task #{task_id} cannot depend on itself");
+                }
+                t.after = after;
+            }
+            if let Some(resources) = req.resources {
+                t.resources = resources;
+            }
+
+            self.db.upsert_task(t)?;
+            t.clone()
+        };
+        self.schedule_and_broadcast().await;
+        Ok(updated)
     }
 
     pub async fn set_priority(self: &Arc<Self>, task_id: u64, priority: Priority) -> Result<Task> {
