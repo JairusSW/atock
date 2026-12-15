@@ -21,8 +21,6 @@ struct HostSnapshot: Codable, Identifiable, Sendable {
     let transport: String?
     let updatedAt: String
     let bootId: String
-    let cpuSlots: Int
-    let usedSlots: Int
     let pause: PauseState
     let vitals: HostVitals?
     let running: [AtockTask]
@@ -49,8 +47,6 @@ struct HostSnapshot: Codable, Identifiable, Sendable {
         case host, label, tags, online, transport, pause, vitals, running, queued, recent
         case updatedAt = "updated_at"
         case bootId = "boot_id"
-        case cpuSlots = "cpu_slots"
-        case usedSlots = "used_slots"
         case runningEstimates = "running_estimates"
         case queuedEstimates = "queued_estimates"
         case nextSlotEta = "next_slot_eta"
@@ -129,11 +125,26 @@ struct AtockTask: Codable, Identifiable, Sendable {
         switch (agent ?? "").lowercased() {
         case "antigravity": return "Antigravity"
         case "gemini": return "Gemini"
+        case "claude-code": return "Claude Code"
         case "claude": return "Claude"
         case "codex": return "Codex"
         case "opencode": return "OpenCode"
         case "cursor": return "Cursor"
-        case "aider": return "Aider"
+        case "windsurf": return "Windsurf"
+        case "copilot": return "Copilot"
+        case "cline": return "Cline"
+        case "roo-code": return "Roo Code"
+        case "kilo-code": return "Kilo Code"
+        case "openhands": return "OpenHands"
+        case "devin": return "Devin"
+        case "goose": return "Goose"
+        case "junie": return "Junie"
+        case "kiro": return "Kiro"
+        case "kimi": return "Kimi"
+        case "qwen": return "Qwen"
+        case "replit": return "Replit"
+        case "trae": return "Trae"
+        case "amp": return "Amp"
         case "": return "Terminal"
         case let other: return other
         }

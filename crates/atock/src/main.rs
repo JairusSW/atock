@@ -119,6 +119,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
     let mut background = false;
     let mut allow_nested = false;
     let mut quiet = false;
+    let mut watch_stdin_eof = false;
     let mut on_host: Option<String> = None;
     let mut agent: Option<String> = None;
 
@@ -189,6 +190,9 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
             "-q" | "--quiet" => {
                 quiet = true;
             }
+            "--watch-stdin-eof" => {
+                watch_stdin_eof = true;
+            }
             "--json" => {
                 ui::set_json_mode(true);
             }
@@ -224,6 +228,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
         background,
         allow_nested,
         quiet,
+        watch_stdin_eof,
         agent,
         command,
     };

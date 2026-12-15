@@ -27,10 +27,11 @@ APP_TARGET="$APP_DIR"
 if [ ! -w "/Applications" ]; then
     APP_TARGET="$HOME/Applications/AtockBar.app"
 fi
-mkdir -p "$APP_TARGET/Contents/MacOS" "$APP_TARGET/Contents/Resources/logos/menubar" "$APP_TARGET/Contents/Resources/logos/states"
+mkdir -p "$APP_TARGET/Contents/MacOS" "$APP_TARGET/Contents/Resources/logos/menubar" "$APP_TARGET/Contents/Resources/logos/states" "$APP_TARGET/Contents/Resources/logos/agents"
 install -m 755 "$ROOT/macos/AtockBar/.build/release/AtockBar" "$APP_TARGET/Contents/MacOS/AtockBar"
 cp "$ROOT/logos/menubar/"*.png "$APP_TARGET/Contents/Resources/logos/menubar/"
 cp "$ROOT/logos/states/"*.png "$APP_TARGET/Contents/Resources/logos/states/"
+cp "$ROOT/logos/agents/"*.png "$APP_TARGET/Contents/Resources/logos/agents/"
 
 # Build native AppIcon.icns from logos/atock.png
 ICONSET="$(mktemp -d)/AppIcon.iconset"

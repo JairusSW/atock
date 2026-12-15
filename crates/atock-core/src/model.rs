@@ -120,6 +120,8 @@ pub struct Task {
     pub git_root: Option<String>,
     pub category: String,
     pub priority: Priority,
+    #[serde(default)]
+    pub manual_order: Option<u64>,
     pub description: Option<String>,
     pub resources: Vec<String>,
     pub after: Vec<u64>,
@@ -217,8 +219,6 @@ pub struct HostSnapshot {
     pub transport: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub boot_id: String,
-    pub cpu_slots: u32,
-    pub used_slots: u32,
     pub pause: PauseState,
     pub vitals: Option<HostVitals>,
     pub running: Vec<Task>,

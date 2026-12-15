@@ -82,6 +82,22 @@ pub struct ReorderQueueRequest {
     pub task_ids: Vec<u64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EditTaskRequest {
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub priority: Option<Priority>,
+    pub eta_secs: Option<u64>,
+    pub cooldown_secs: Option<u64>,
+    pub stall_timeout_secs: Option<u64>,
+    /// `Some(true)` = force exclusive, `Some(false)` = allow parallel.
+    pub exclusive: Option<bool>,
+    /// Replace `--after` dependencies when `Some`.
+    pub after: Option<Vec<u64>>,
+    /// Replace `-r` resource locks when `Some`.
+    pub resources: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelRequest {
     #[serde(default)]

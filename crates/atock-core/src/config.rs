@@ -28,8 +28,6 @@ pub struct HostConfig {
     pub db_path: PathBuf,
     /// Path to directory for background task logs.
     pub log_dir: PathBuf,
-    /// Total concurrent CPU slot budget on this host.
-    pub cpu_slots: u32,
     /// Default stall detection threshold in seconds (0 = disabled).
     pub stall_timeout_secs: u64,
     /// Optional capability tags for this host (e.g. ["arm64", "macos"]).
@@ -53,8 +51,6 @@ pub struct CategoryRule {
     /// Optional named exclusion group (e.g. "timing"): at most 1 task in this group runs at a time,
     /// while non-conflicting categories can still run concurrently.
     pub exclusive_group: Option<String>,
-    /// Slot cost against `host.cpu_slots` (0 = unlimited when not blocked by exclusive).
-    pub slot_cost: u32,
     /// Optional hard cap on simultaneous tasks in this category.
     pub max_concurrent: Option<u32>,
     /// Default settle cooldown before this category starts after prior tasks finish.
@@ -70,7 +66,6 @@ impl Default for CategoryRule {
         Self {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 1,
             max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,
@@ -111,11 +106,6 @@ impl Default for HostConfig {
         let state_dir = default_state_dir();
         let cfg_dir = default_config_dir();
         let hostname = detect_hostname();
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(4);
-        // Sensible slot budget: ~4 on laptops/desktops, ~8 on 16c/32t workstations
-        let cpu_slots = if cpus >= 24 { 8 } else if cpus >= 12 { 6 } else { 4 };
 
         Self {
             name: hostname,
@@ -125,7 +115,6 @@ impl Default for HostConfig {
             socket_path: state_dir.join("atockd.sock"),
             db_path: state_dir.join("atock.db"),
             log_dir: state_dir.join("logs"),
-            cpu_slots,
             stall_timeout_secs: 300,
             tags: default_host_tags(),
         }
@@ -161,7 +150,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: true,
             exclusive_group: Some("timing".to_string()),
-            slot_cost: 999,
             max_concurrent: Some(1),
             cooldown_secs: 0,
             quiet_telemetry: true,
@@ -173,7 +161,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: Some("timing".to_string()),
-            slot_cost: 1,
             max_concurrent: Some(1),
             cooldown_secs: 0,
             quiet_telemetry: true,
@@ -185,7 +172,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 2,
             max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,
@@ -197,7 +183,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 2,
             max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,
@@ -209,8 +194,7 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 1,
-            max_concurrent: Some(2),
+            max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,
             stall_timeout_secs: None,
@@ -221,7 +205,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 1,
             max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,
@@ -233,7 +216,6 @@ pub fn builtin_categories() -> BTreeMap<String, CategoryRule> {
         CategoryRule {
             exclusive: false,
             exclusive_group: None,
-            slot_cost: 0,
             max_concurrent: None,
             cooldown_secs: 0,
             quiet_telemetry: false,

@@ -46,7 +46,10 @@ pub fn print_host_section(host: &HostSnapshot, is_local: bool, cwd_filter: Optio
         } else {
             ui::yellow(&format!("next bench ~{}", format_duration(host.headline_wait_secs)))
         };
-        let mut meta = vec![next, ui::dim(&format!("slots {}/{}", host.used_slots, host.cpu_slots))];
+        let mut meta = vec![next];
+        if !host.running.is_empty() {
+            meta.push(ui::dim(&format!("{} running", host.running.len())));
+        }
         if let Some(ref v) = host.vitals {
             if v.telemetry_paused {
                 meta.push(ui::dim("quiet"));

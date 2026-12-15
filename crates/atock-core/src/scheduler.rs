@@ -42,11 +42,12 @@ pub fn effective_priority(
 ) -> i32 {
     let base = task.priority.0 as i32;
     let waited_mins = (now - task.enqueued_at).num_seconds().max(0) / 60;
-    // Background priority (<= 10) does not age past low; normal+ ages +1/min up to +25
+    // Background priority (<= 10) does not age past low; normal+ ages +2/min up to +30
+    // so long tasks never starve behind shorter ones.
     let aging = if task.priority.0 <= Priority::BG.0 {
         0
     } else {
-        (waited_mins as i32).min(25)
+        ((waited_mins * 2) as i32).min(30)
     };
     let fairness_penalty = match last_project_by_cat.get(&task.category) {
         Some(prev) if prev == task.project_key() => -1,
@@ -61,6 +62,7 @@ struct SimTask {
     category: String,
     rule: CategoryRule,
     priority: Priority,
+    manual_order: Option<u64>,
     project: String,
     resources: Vec<String>,
     after: Vec<u64>,
@@ -73,12 +75,20 @@ struct SimTask {
 
 impl SimTask {
     fn from_task(t: &Task, cfg: &Config) -> Self {
-        let rule = cfg.category_rule(&t.category);
+        let mut rule = cfg.category_rule(&t.category);
+        if let Some(ex) = t.exclusive_override {
+            rule.exclusive = ex;
+            if !ex {
+                rule.exclusive_group = None;
+                rule.max_concurrent = None;
+            }
+        }
         Self {
             id: t.id,
             category: t.category.clone(),
             rule,
             priority: t.priority,
+            manual_order: t.manual_order,
             project: t.project_key().to_string(),
             resources: t.resources.clone(),
             after: t.after.clone(),
@@ -96,21 +106,13 @@ impl SimTask {
         let aging = if self.priority.0 <= Priority::BG.0 {
             0
         } else {
-            (waited_mins as i32).min(25)
+            ((waited_mins * 2) as i32).min(30)
         };
         let penalty = match last_project.get(&self.category) {
             Some(prev) if prev == &self.project => -1,
             _ => 0,
         };
         base + aging + penalty
-    }
-
-    fn slot_cost(&self, cpu_slots: u32) -> u32 {
-        if self.rule.exclusive {
-            cpu_slots
-        } else {
-            self.rule.slot_cost.min(cpu_slots)
-        }
     }
 }
 
@@ -135,15 +137,10 @@ fn estimate_running_finish(task: &Task, now: DateTime<Utc>) -> RunningEstimate {
     }
 }
 
-fn used_slots(running: &[SimTask], cpu_slots: u32) -> u32 {
-    running.iter().map(|t| t.slot_cost(cpu_slots)).sum()
-}
-
 /// Check if `cand` can start right now alongside `running`, returning Ok(()) or Err(reason).
 fn can_start_now(
     cand: &SimTask,
     running: &[SimTask],
-    cpu_slots: u32,
     now: DateTime<Utc>,
     last_ended: Option<DateTime<Utc>>,
     terminal: &HashMap<u64, TaskState>,
@@ -198,14 +195,7 @@ fn can_start_now(
         }
     }
 
-    // 6. CPU slot budget
-    let cost = cand.slot_cost(cpu_slots);
-    let used = used_slots(running, cpu_slots);
-    if cost > 0 && used + cost > cpu_slots {
-        return Err((format!("slots {used}/{cpu_slots}"), None));
-    }
-
-    // 7. Cooldown check (only applies when prior work ended recently)
+    // 6. Cooldown check (only applies when prior work ended recently)
     let cd = cand.cooldown_secs.max(cand.rule.cooldown_secs);
     if cd > 0 {
         if let Some(ended) = last_ended {
@@ -221,7 +211,7 @@ fn can_start_now(
 }
 
 /// Does `cand` conflict with `head` such that running `cand` now could delay `head`?
-fn conflicts_with_head(cand: &SimTask, head: &SimTask, cpu_slots: u32) -> bool {
+fn conflicts_with_head(cand: &SimTask, head: &SimTask) -> bool {
     if head.rule.exclusive || cand.rule.exclusive {
         return true;
     }
@@ -232,20 +222,13 @@ fn conflicts_with_head(cand: &SimTask, head: &SimTask, cpu_slots: u32) -> bool {
     if cand.resources.iter().any(|r| head.resources.contains(r)) {
         return true;
     }
-    if head.category == cand.category && head.rule.max_concurrent.is_some() {
-        return true;
-    }
-    // If both need slots and together exceed cpu_slots, they compete for slots
-    let hc = head.slot_cost(cpu_slots);
-    let cc = cand.slot_cost(cpu_slots);
-    hc > 0 && cc > 0 && hc + cc > cpu_slots
+    head.category == cand.category && head.rule.max_concurrent.is_some()
 }
 
 /// Earliest time all currently-running blockers of `head` will have finished.
 fn shadow_start_time(
     head: &SimTask,
     running: &[SimTask],
-    cpu_slots: u32,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
     if running.is_empty() {
@@ -259,33 +242,15 @@ fn shadow_start_time(
             .unwrap_or(now)
             .max(now);
     }
-    // Collect blockers by group, resource, category limit, or slot pressure
     let mut blocker_finish = now;
     for r in running {
         let grp_conflict = head.rule.exclusive_group.is_some()
             && head.rule.exclusive_group == r.rule.exclusive_group;
         let res_conflict = head.resources.iter().any(|res| r.resources.contains(res));
-        if r.rule.exclusive || grp_conflict || res_conflict {
+        let cat_conflict = head.category == r.category && head.rule.max_concurrent.is_some();
+        if r.rule.exclusive || grp_conflict || res_conflict || cat_conflict {
             if let Some(f) = r.est_finish_at {
                 blocker_finish = blocker_finish.max(f);
-            }
-        }
-    }
-    // If slots are the bottleneck, find earliest finish(es) freeing enough slots
-    let needed = head.slot_cost(cpu_slots);
-    let used = used_slots(running, cpu_slots);
-    if needed > 0 && used + needed > cpu_slots {
-        let mut sorted: Vec<&SimTask> = running.iter().filter(|r| r.slot_cost(cpu_slots) > 0).collect();
-        sorted.sort_by_key(|r| r.est_finish_at.unwrap_or(now));
-        let mut freed = 0u32;
-        let deficit = (used + needed).saturating_sub(cpu_slots);
-        for r in sorted {
-            freed += r.slot_cost(cpu_slots);
-            if let Some(f) = r.est_finish_at {
-                blocker_finish = blocker_finish.max(f);
-            }
-            if freed >= deficit {
-                break;
             }
         }
     }
@@ -329,7 +294,6 @@ pub fn decide_dispatch(
         };
     }
 
-    let cpu_slots = ctx.config.host.cpu_slots.max(1);
     let mut sim_running: Vec<SimTask> = running
         .iter()
         .map(|t| {
@@ -341,11 +305,24 @@ pub fn decide_dispatch(
         .collect();
 
     let mut last_proj = ctx.last_project_by_cat.clone();
+    // Smart ordering:
+    // 1. Highest effective priority (explicit priority + drag-reorder + anti-starvation aging)
+    // 2. Within same priority: non-exclusive parallelizable work packs before exclusive,
+    //    and Shortest-Job-First minimizes average wait & total makespan.
+    // 3. FIFO tie-breaker by enqueued_at / id.
     eligible.sort_by(|a, b| {
-        b.effective_prio(ctx.now, &last_proj)
-            .cmp(&a.effective_prio(ctx.now, &last_proj))
-            .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
-            .then_with(|| a.id.cmp(&b.id))
+        match (a.manual_order, b.manual_order) {
+            (Some(ra), Some(rb)) => ra.cmp(&rb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b
+                .effective_prio(ctx.now, &last_proj)
+                .cmp(&a.effective_prio(ctx.now, &last_proj))
+                .then_with(|| a.rule.exclusive.cmp(&b.rule.exclusive))
+                .then_with(|| a.est_duration_secs.cmp(&b.est_duration_secs))
+                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
+                .then_with(|| a.id.cmp(&b.id)),
+        }
     });
 
     let mut to_start = Vec::new();
@@ -365,7 +342,6 @@ pub fn decide_dispatch(
         match can_start_now(
             &cand,
             &sim_running,
-            cpu_slots,
             ctx.now,
             ctx.last_task_ended_at,
             ctx.terminal_states,
@@ -374,7 +350,7 @@ pub fn decide_dispatch(
                 // Verify we won't delay any higher-priority reserved head task (Slurm backfill rule!)
                 let mut delays_reserved = false;
                 for (head, shadow_start) in &reserved_heads {
-                    if conflicts_with_head(&cand, head, cpu_slots) {
+                    if conflicts_with_head(&cand, head) {
                         let cand_finish =
                             ctx.now + Duration::seconds(cand.est_duration_secs as i64);
                         // Also include head's cooldown if head needs quiet cooldown after cand
@@ -400,7 +376,7 @@ pub fn decide_dispatch(
                     next_wake = Some(next_wake.map_or(w, |cur| cur.min(w)));
                 }
                 // Reserve shadow slot for this higher-priority blocked task so later conflicting tasks don't starve it
-                let shadow = shadow_start_time(&cand, &sim_running, cpu_slots, ctx.now);
+                let shadow = shadow_start_time(&cand, &sim_running, ctx.now);
                 reserved_heads.push((cand, shadow));
             }
         }
@@ -419,7 +395,6 @@ pub fn simulate(
     queued: &[Task],
     ctx: &SchedulerContext<'_>,
 ) -> SimulationResult {
-    let cpu_slots = ctx.config.host.cpu_slots.max(1);
     let mut running_estimates = BTreeMap::new();
     for t in running {
         running_estimates.insert(t.id, estimate_running_finish(t, ctx.now));
@@ -450,6 +425,7 @@ pub fn simulate(
             category: cat.to_string(),
             rule: ctx.config.category_rule(cat),
             priority: Priority::NORMAL,
+            manual_order: None,
             project: "__probe__".to_string(),
             resources: Vec::new(),
             after: Vec::new(),
@@ -469,7 +445,6 @@ pub fn simulate(
         .or_else(|| next_slot_eta.get(&ctx.config.defaults.category))
         .unwrap_or(&0);
 
-    let _ = cpu_slots;
     SimulationResult {
         running_estimates,
         queued_estimates,
@@ -485,7 +460,6 @@ fn run_simulation(
     ctx: &SchedulerContext<'_>,
     probe: Option<SimTask>,
 ) -> (BTreeMap<u64, QueuedEstimate>, Option<u64>) {
-    let cpu_slots = ctx.config.host.cpu_slots.max(1);
     let mut sim_now = ctx.now;
     let mut last_ended = ctx.last_task_ended_at;
     let mut terminal = ctx.terminal_states.clone();
@@ -515,7 +489,7 @@ fn run_simulation(
         if ctx.paused {
             initial_block_reason.insert(t.id, Some("host paused".to_string()));
         } else {
-            match can_start_now(t, &sim_running, cpu_slots, ctx.now, last_ended, &terminal) {
+            match can_start_now(t, &sim_running, ctx.now, last_ended, &terminal) {
                 Ok(()) => {
                     initial_block_reason.insert(t.id, None);
                 }
@@ -536,12 +510,20 @@ fn run_simulation(
             break;
         }
 
-        // Sort queued by effective priority at sim_now
+        // Sort queued: explicit manual drag order wins, then effective priority + parallel-first + SJF
         sim_queued.sort_by(|a, b| {
-            b.effective_prio(sim_now, &last_proj)
-                .cmp(&a.effective_prio(sim_now, &last_proj))
-                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
-                .then_with(|| a.id.cmp(&b.id))
+            match (a.manual_order, b.manual_order) {
+                (Some(ra), Some(rb)) => ra.cmp(&rb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b
+                    .effective_prio(sim_now, &last_proj)
+                    .cmp(&a.effective_prio(sim_now, &last_proj))
+                    .then_with(|| a.rule.exclusive.cmp(&b.rule.exclusive))
+                    .then_with(|| a.est_duration_secs.cmp(&b.est_duration_secs))
+                    .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
+                    .then_with(|| a.id.cmp(&b.id)),
+            }
         });
 
         let mut reserved_heads: Vec<(SimTask, DateTime<Utc>)> = Vec::new();
@@ -557,11 +539,11 @@ fn run_simulation(
                 continue;
             }
 
-            match can_start_now(cand, &sim_running, cpu_slots, sim_now, last_ended, &terminal) {
+            match can_start_now(cand, &sim_running, sim_now, last_ended, &terminal) {
                 Ok(()) => {
                     let mut delays_reserved = false;
                     for (head, shadow_start) in &reserved_heads {
-                        if conflicts_with_head(cand, head, cpu_slots) {
+                        if conflicts_with_head(cand, head) {
                             let cand_finish =
                                 sim_now + Duration::seconds(cand.est_duration_secs as i64);
                             let head_cd = head.cooldown_secs.max(head.rule.cooldown_secs) as i64;
@@ -609,7 +591,7 @@ fn run_simulation(
                         let t = sim_now + Duration::seconds(w as i64);
                         next_cooldown_wake = Some(next_cooldown_wake.map_or(t, |cur| cur.min(t)));
                     }
-                    let shadow = shadow_start_time(cand, &sim_running, cpu_slots, sim_now);
+                    let shadow = shadow_start_time(cand, &sim_running, sim_now);
                     reserved_heads.push((cand.clone(), shadow));
                 }
             }
@@ -692,9 +674,11 @@ mod tests {
             git_root: Some(cwd.to_string()),
             category: cat.to_string(),
             priority: prio,
+            manual_order: None,
             description: None,
             resources: Vec::new(),
             after: Vec::new(),
+            exclusive_override: None,
             mode: ExecutionMode::ClientExec,
             state: TaskState::Queued,
             est_duration_secs: est_secs,
@@ -721,8 +705,7 @@ mod tests {
 
     #[test]
     fn builds_and_tests_run_in_parallel_bench_runs_alone() {
-        let mut cfg = Config::default();
-        cfg.host.cpu_slots = 4;
+        let cfg = Config::default();
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
@@ -746,8 +729,7 @@ mod tests {
 
     #[test]
     fn backfills_short_build_while_draining_for_bench() {
-        let mut cfg = Config::default();
-        cfg.host.cpu_slots = 4;
+        let cfg = Config::default();
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
@@ -764,9 +746,6 @@ mod tests {
         running_build.state = TaskState::Running;
         running_build.started_at = Some(now);
 
-        // High-prio bench wants to drain running_build (180s left).
-        // Short build (45s) fits inside the 180s drain window -> backfills!
-        // Long build (300s) would delay bench -> held!
         let q = vec![
             make_task(2, "bench", Priority::HIGH, 120, "/b"),
             make_task(3, "build", Priority::NORMAL, 45, "/c"),
@@ -775,18 +754,16 @@ mod tests {
         let dec = decide_dispatch(&[running_build.clone()], &q, &ctx);
         assert_eq!(dec.to_start, vec![3]);
 
-        // Forward simulation checks ETAs
         let sim = simulate(&[running_build], &q, &ctx);
         assert_eq!(sim.queued_estimates[&3].wait_secs, 0);
         assert!(sim.queued_estimates[&3].backfilled);
         assert_eq!(sim.queued_estimates[&2].wait_secs, 180);
-        assert_eq!(sim.queued_estimates[&4].wait_secs, 300); // 180 + 120
+        assert_eq!(sim.queued_estimates[&4].wait_secs, 300);
     }
 
     #[test]
     fn respects_cooldown_before_bench() {
-        let mut cfg = Config::default();
-        cfg.host.cpu_slots = 4;
+        let cfg = Config::default();
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
@@ -812,8 +789,7 @@ mod tests {
 
     #[test]
     fn timing_allows_parallel_builds_but_serializes_timing() {
-        let mut cfg = Config::default();
-        cfg.host.cpu_slots = 4;
+        let cfg = Config::default();
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
@@ -834,8 +810,64 @@ mod tests {
             make_task(2, "timing", Priority::HIGH, 100, "/b"),
             make_task(3, "build", Priority::NORMAL, 200, "/c"),
         ];
-        // Build does not conflict with timing (slot cost 2 + 1 <= 4, no exclusive_group conflict)
         let dec = decide_dispatch(&[t1], &q, &ctx);
         assert_eq!(dec.to_start, vec![3]);
+    }
+
+    #[test]
+    fn packs_parallel_builds_and_shortest_first_within_same_priority() {
+        let cfg = Config::default();
+        let now = Utc::now();
+        let last_proj = HashMap::new();
+        let terminal = HashMap::new();
+        let ctx = SchedulerContext {
+            config: &cfg,
+            now,
+            paused: false,
+            last_task_ended_at: None,
+            last_project_by_cat: &last_proj,
+            terminal_states: &terminal,
+        };
+
+        let q = vec![
+            make_task(1, "bench", Priority::NORMAL, 300, "/a"),
+            make_task(2, "build", Priority::NORMAL, 120, "/b"),
+            make_task(3, "test", Priority::NORMAL, 30, "/c"),
+            make_task(4, "general", Priority::NORMAL, 20, "/d"),
+            make_task(5, "build", Priority::NORMAL, 90, "/e"),
+            make_task(6, "test", Priority::NORMAL, 60, "/f"),
+        ];
+        let dec = decide_dispatch(&[], &q, &ctx);
+        assert_eq!(dec.to_start, vec![4, 3, 6, 5, 2]);
+    }
+
+    #[test]
+    fn exclusive_and_parallel_overrides_control_concurrency() {
+        let cfg = Config::default();
+        let now = Utc::now();
+        let last_proj = HashMap::new();
+        let terminal = HashMap::new();
+        let ctx = SchedulerContext {
+            config: &cfg,
+            now,
+            paused: false,
+            last_task_ended_at: None,
+            last_project_by_cat: &last_proj,
+            terminal_states: &terminal,
+        };
+
+        // A `bench` explicitly marked --parallel can run alongside a `build`
+        let mut parallel_bench = make_task(1, "bench", Priority::NORMAL, 60, "/a");
+        parallel_bench.exclusive_override = Some(false);
+        let build = make_task(2, "build", Priority::NORMAL, 60, "/b");
+        let dec = decide_dispatch(&[], &[parallel_bench, build], &ctx);
+        assert_eq!(dec.to_start, vec![1, 2]);
+
+        // A `build` explicitly marked --exclusive runs alone
+        let mut ex_build = make_task(3, "build", Priority::HIGH, 60, "/c");
+        ex_build.exclusive_override = Some(true);
+        let test = make_task(4, "test", Priority::NORMAL, 60, "/d");
+        let dec2 = decide_dispatch(&[], &[ex_build, test], &ctx);
+        assert_eq!(dec2.to_start, vec![3]);
     }
 }

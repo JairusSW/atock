@@ -9,7 +9,7 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub struct RunOptions {
@@ -24,6 +24,7 @@ pub struct RunOptions {
     pub background: bool,
     pub allow_nested: bool,
     pub quiet: bool,
+    pub watch_stdin_eof: bool,
     pub agent: Option<String>,
     pub command: Vec<String>,
 }
@@ -50,7 +51,7 @@ pub fn detect_agent(explicit: Option<String>) -> Option<String> {
             return Some("antigravity".to_string());
         }
         if ku == "CLAUDECODE" || ku.starts_with("CLAUDE_CODE_") {
-            return Some("claude".to_string());
+            return Some("claude-code".to_string());
         }
         if ku.starts_with("CODEX_") || ku.starts_with("OPENAI_CODEX") {
             return Some("codex".to_string());
@@ -64,6 +65,27 @@ pub fn detect_agent(explicit: Option<String>) -> Option<String> {
         if ku.starts_with("CURSOR_") && ku != "CURSOR_SHAPE" {
             return Some("cursor".to_string());
         }
+        if ku.starts_with("WINDSURF_") {
+            return Some("windsurf".to_string());
+        }
+        if ku.starts_with("AMP_") {
+            return Some("amp".to_string());
+        }
+        if ku.starts_with("CLINE_") {
+            return Some("cline".to_string());
+        }
+        if ku.starts_with("GOOSE_") {
+            return Some("goose".to_string());
+        }
+        if ku.starts_with("KIRO_") {
+            return Some("kiro".to_string());
+        }
+        if ku.starts_with("REPLIT_") || ku == "REPL_ID" {
+            return Some("replit".to_string());
+        }
+        if ku.starts_with("GITHUB_COPILOT") || ku.starts_with("COPILOT_") {
+            return Some("copilot".to_string());
+        }
     }
 
     // 2. Fallback: walk up parent process chain (up to 8 hops)
@@ -72,23 +94,35 @@ pub fn detect_agent(explicit: Option<String>) -> Option<String> {
 
 fn match_agent_name(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("antigravity") {
-        Some("antigravity")
-    } else if lower.contains("claude") {
-        Some("claude")
-    } else if lower.contains("codex") {
-        Some("codex")
-    } else if lower.contains("opencode") {
-        Some("opencode")
-    } else if lower.contains("gemini") {
-        Some("gemini")
-    } else if lower.contains("cursor") {
-        Some("cursor")
-    } else if lower.contains("aider") {
-        Some("aider")
-    } else {
-        None
+    for (needle, name) in [
+        ("antigravity", "antigravity"),
+        ("claude-code", "claude-code"),
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("opencode", "opencode"),
+        ("gemini", "gemini"),
+        ("cursor", "cursor"),
+        ("windsurf", "windsurf"),
+        ("copilot", "copilot"),
+        ("cline", "cline"),
+        ("roo-code", "roo-code"),
+        ("kilo-code", "kilo-code"),
+        ("openhands", "openhands"),
+        ("devin", "devin"),
+        ("goose", "goose"),
+        ("junie", "junie"),
+        ("kiro", "kiro"),
+        ("kimi", "kimi"),
+        ("qwen", "qwen"),
+        ("replit", "replit"),
+        ("trae", "trae"),
+        ("amp", "amp"),
+    ] {
+        if lower.contains(needle) {
+            return Some(name);
+        }
     }
+    None
 }
 
 fn detect_agent_from_ancestors() -> Option<String> {
@@ -212,14 +246,46 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     let token: String;
     let mut showed_wait_line = false;
 
-    // Wait for GRANT (handling Ctrl-C cleanly while queued)
+    // Optional stdin-EOF disconnect monitor (used by non-TTY `--on <host>` so killing local client
+    // immediately cancels or terminates the remote task even on SIGKILL).
+    let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
+    if opts.watch_stdin_eof {
+        tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    } else {
+        drop(eof_tx);
+    }
+
+    // Wait for GRANT (handling Ctrl-C / SIGTERM / parent EOF cleanly while queued)
     let mut line = String::new();
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut eof_closed = !opts.watch_stdin_eof;
 
     loop {
         line.clear();
         tokio::select! {
+            _ = &mut eof_rx, if !eof_closed => {
+                if showed_wait_line && is_tty {
+                    eprint!("\r\x1b[2K");
+                    let _ = std::io::stderr().flush();
+                }
+                if task_id > 0 {
+                    let _ = send_msg(&mut write_half, &ClientExecMsg::CancelSelf { task_id }).await;
+                }
+                return Ok(129);
+            }
             _ = sigint.recv() => {
                 if showed_wait_line && is_tty {
                     eprint!("\r\x1b[2K");
@@ -306,18 +372,34 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     cmd.args(args)
         .env("ATOCK_TASK_ID", task_id.to_string())
         .env("ATOCK_TOKEN", &token)
-        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
+    // For non-interactive remote tasks (`--watch-stdin-eof`), wire child stdin to /dev/null
+    // and disable git terminal prompts so prompts never trigger SIGTTIN (stopped/T).
+    if opts.watch_stdin_eof {
+        cmd.stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0");
+    } else {
+        cmd.stdin(std::process::Stdio::inherit());
+    }
+
+    let is_any_tty = !opts.watch_stdin_eof
+        && (std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal());
+    let isolate_pgid = !is_any_tty;
+
     #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            // Put child in its own process group so signals & orphan tracking cover all descendants
-            // without detaching from the controlling terminal!
-            libc::setpgid(0, 0);
-            Ok(())
-        });
+    if isolate_pgid {
+        unsafe {
+            cmd.pre_exec(|| {
+                // Only create a dedicated process group when no controlling TTY is attached;
+                // otherwise moving the child out of the foreground TTY pgrp triggers SIGTTIN/SIGTTOU.
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
     }
 
     let mut child = match cmd.spawn() {
@@ -336,7 +418,7 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     };
 
     let child_pid = child.id().unwrap_or(0);
-    let child_pgid = child_pid;
+    let child_pgid = if isolate_pgid { child_pid } else { 0 };
     let _ = send_msg(
         &mut write_half,
         &ClientExecMsg::Started {
@@ -375,6 +457,19 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
                 };
                 break code;
             }
+            _ = &mut eof_rx, if !eof_closed => {
+                eof_closed = true;
+                // Remote caller disconnected: wake any stopped child and terminate cleanly, escalating to SIGKILL.
+                forward_signal(child_pid, child_pgid, libc::SIGCONT);
+                forward_signal(child_pid, child_pgid, libc::SIGTERM);
+                let p = child_pid;
+                let g = child_pgid;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    forward_signal(p, g, libc::SIGCONT);
+                    forward_signal(p, g, libc::SIGKILL);
+                });
+            }
             _ = hb_interval.tick() => {
                 let _ = send_msg(&mut write_half, &ClientExecMsg::Heartbeat {
                     task_id,
@@ -383,15 +478,15 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
             }
             _ = sigint.recv() => {
                 last_sig.store(libc::SIGINT, Ordering::Relaxed);
-                forward_pgid(child_pgid, libc::SIGINT);
+                forward_signal(child_pid, child_pgid, libc::SIGINT);
             }
             _ = sigterm.recv() => {
                 last_sig.store(libc::SIGTERM, Ordering::Relaxed);
-                forward_pgid(child_pgid, libc::SIGTERM);
+                forward_signal(child_pid, child_pgid, libc::SIGTERM);
             }
             _ = sighup.recv() => {
                 last_sig.store(libc::SIGHUP, Ordering::Relaxed);
-                forward_pgid(child_pgid, libc::SIGHUP);
+                forward_signal(child_pid, child_pgid, libc::SIGHUP);
             }
         }
     };
@@ -413,7 +508,7 @@ pub async fn run_remote_foreground(cfg: &Config, host: &str, opts: RunOptions) -
         .and_then(|p| p.ssh.clone())
         .unwrap_or_else(|| host.to_string());
 
-    let mut remote_args = vec!["atock".to_string()];
+    let mut remote_args = vec!["atock".to_string(), "--watch-stdin-eof".to_string()];
     remote_args.push("-t".to_string());
     remote_args.push(opts.category);
     remote_args.push("-p".to_string());
@@ -459,21 +554,58 @@ pub async fn run_remote_foreground(cfg: &Config, host: &str, opts: RunOptions) -
         .join(" ");
 
     let mut ssh_cmd = tokio::process::Command::new("ssh");
-    ssh_cmd.args(["-o", "LogLevel=QUIET"]);
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        ssh_cmd.arg("-t");
-    }
+    ssh_cmd.args([
+        "-T",
+        "-o",
+        "LogLevel=QUIET",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ]);
+    // Hold stdin pipe open as a disconnect sentinel: if local `atock` dies (even SIGKILL),
+    // SSH immediately sends EOF to remote `atock --watch-stdin-eof`, cancelling/killing the remote job.
     ssh_cmd
         .arg(&ssh_target)
         .arg(&quoted)
-        .stdin(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    let status = ssh_cmd
-        .status()
-        .await
+    let mut child = ssh_cmd
+        .spawn()
         .with_context(|| format!("failed launching ssh to {ssh_target}"))?;
+    let mut keep_stdin = child.stdin.take();
+
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
+    let status = loop {
+        tokio::select! {
+            res = child.wait() => {
+                break res.with_context(|| format!("failed waiting on ssh to {ssh_target}"))?;
+            }
+            _ = sigint.recv() => {
+                drop(keep_stdin.take());
+                if let Some(pid) = child.id() {
+                    forward_signal(pid, 0, libc::SIGINT);
+                }
+            }
+            _ = sigterm.recv() => {
+                drop(keep_stdin.take());
+                if let Some(pid) = child.id() {
+                    forward_signal(pid, 0, libc::SIGTERM);
+                }
+            }
+            _ = sighup.recv() => {
+                drop(keep_stdin.take());
+                if let Some(pid) = child.id() {
+                    forward_signal(pid, 0, libc::SIGHUP);
+                }
+            }
+        }
+    };
     Ok(status.code().unwrap_or(1))
 }
 
@@ -487,10 +619,14 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-fn forward_pgid(pgid: u32, sig: i32) {
+fn forward_signal(pid: u32, pgid: u32, sig: i32) {
     if pgid > 0 {
         unsafe {
             libc::kill(-(pgid as libc::pid_t), sig);
+        }
+    } else if pid > 0 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, sig);
         }
     }
 }

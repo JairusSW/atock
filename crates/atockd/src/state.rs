@@ -269,6 +269,7 @@ impl DaemonState {
             git_root: spec.git_root,
             category,
             priority: spec.priority,
+            manual_order: None,
             description: spec.description,
             resources: spec.resources,
             after: spec.after,
@@ -307,7 +308,7 @@ impl DaemonState {
             let mut inner = self.inner.lock().await;
             if let Some(t) = inner.running.iter_mut().find(|t| t.id == task_id) {
                 t.child_pid = Some(child_pid);
-                t.child_pgid = Some(child_pgid);
+                t.child_pgid = if child_pgid > 0 { Some(child_pgid) } else { None };
                 t.child_start_time =
                     child_start_time.or_else(|| sys::process_start_time(child_pid));
                 let _ = self.db.upsert_task(t);
@@ -419,6 +420,7 @@ impl DaemonState {
                 bail!("task #{task_id} is not in the queue");
             };
             t.priority = priority;
+            t.manual_order = None;
             self.db.upsert_task(t)?;
             t.clone()
         };
@@ -445,14 +447,15 @@ impl DaemonState {
             }
             ordered.extend(remaining);
 
-            // Assign strictly descending priorities (spaced by 3 when small, 1 when large)
-            // so the dragged order is strictly honored without disturbing running work.
+            // Assign explicit manual_order ranks (1..=n) + descending priorities so the dragged order
+            // always sticks regardless of aging, category, or duration, without touching running work.
             let n = ordered.len();
             let step: i32 = if n <= 20 { 3 } else { 1 };
             let top: i32 = 90;
             for (idx, task) in ordered.iter_mut().enumerate() {
                 let p = (top - (idx as i32) * step).clamp(11, 95) as u8;
                 task.priority = Priority(p);
+                task.manual_order = Some((idx + 1) as u64);
                 let _ = self.db.upsert_task(task);
             }
 
@@ -489,18 +492,60 @@ impl DaemonState {
                 inner.recent.insert(0, t.clone());
                 inner.recent.truncate(30);
                 t
-            } else if let Some(t) = inner.running.iter_mut().find(|t| t.id == task_id) {
+            } else if let Some(idx) = inner.running.iter().position(|t| t.id == task_id) {
                 if !force {
                     bail!(
-                        "task #{task_id} is currently running; pass --force to send SIGTERM"
+                        "task #{task_id} is currently running; pass --force to terminate it"
                     );
                 }
-                if let Some(pgid) = t.child_pgid.or(t.child_pid) {
-                    sys::signal_process_group(pgid, libc::SIGTERM);
+                let target_pid = inner.running[idx].child_pid;
+                let target_pgid = inner.running[idx].child_pgid;
+                let expected_start = inner.running[idx].child_start_time;
+
+                // If no live child process exists (e.g. client died right around GRANT),
+                // remove it immediately so it never blocks the queue.
+                let any_alive = target_pgid.map(sys::pgid_is_alive).unwrap_or(false)
+                    || target_pid
+                        .map(|p| sys::pid_is_alive(p, expected_start))
+                        .unwrap_or(false);
+                if !any_alive {
+                    let mut t = inner.running.remove(idx);
+                    let now = Utc::now();
+                    t.state = TaskState::Cancelled;
+                    t.ended_at = Some(now);
+                    t.status_note = Some(format!("force-cancelled ({note})"));
+                    let _ = self.db.upsert_task(&t);
+                    inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                    inner.client_channels.remove(&task_id);
+                    inner.stall_trackers.remove(&task_id);
+                    inner.last_task_ended_at = Some(now);
+                    let _ = self.db.set_last_ended(now);
+                    inner.recent.insert(0, t.clone());
+                    inner.recent.truncate(30);
+                    t
+                } else {
+                    let t = &mut inner.running[idx];
+                    // Wake stopped (T/SIGSTOP/SIGTTIN) processes first so SIGTERM is actually delivered!
+                    sys::signal_target(target_pid, target_pgid, libc::SIGCONT);
+                    sys::signal_target(target_pid, target_pgid, libc::SIGTERM);
+                    t.status_note = Some(format!("SIGCONT+SIGTERM sent ({note})"));
+                    let _ = self.db.upsert_task(t);
+
+                    // Escalate to SIGKILL after 4s if still alive
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        let still_alive = target_pgid.map(sys::pgid_is_alive).unwrap_or(false)
+                            || target_pid
+                                .map(|p| sys::pid_is_alive(p, expected_start))
+                                .unwrap_or(false);
+                        if still_alive {
+                            sys::signal_target(target_pid, target_pgid, libc::SIGCONT);
+                            sys::signal_target(target_pid, target_pgid, libc::SIGKILL);
+                        }
+                    });
+
+                    t.clone()
                 }
-                t.status_note = Some(format!("SIGTERM sent ({note})"));
-                let _ = self.db.upsert_task(t);
-                t.clone()
             } else {
                 bail!("task #{task_id} not found");
             }
@@ -580,19 +625,6 @@ impl DaemonState {
             terminal_states: &inner.terminal_states,
         };
         let sim = simulate(&inner.running, &inner.queued, &ctx);
-        let cpu_slots = self.config.host.cpu_slots.max(1);
-        let used_slots: u32 = inner
-            .running
-            .iter()
-            .map(|t| {
-                let r = self.config.category_rule(&t.category);
-                if r.exclusive {
-                    cpu_slots
-                } else {
-                    r.slot_cost.min(cpu_slots)
-                }
-            })
-            .sum();
 
         // Sort queued by simulated execution order so CLI and UI always show actual dispatch order!
         let mut ordered_queued = inner.queued.clone();
@@ -611,8 +643,6 @@ impl DaemonState {
             transport: Some("local".to_string()),
             updated_at: now,
             boot_id: self.boot_id.clone(),
-            cpu_slots,
-            used_slots,
             pause: inner.pause.clone(),
             vitals: Some(inner.vitals.clone()),
             running: inner.running.clone(),
@@ -985,8 +1015,6 @@ fn offline_peer_snapshot(name: &str, label: Option<String>, tags: Vec<String>) -
         transport: None,
         updated_at: Utc::now(),
         boot_id: String::new(),
-        cpu_slots: 0,
-        used_slots: 0,
         pause: PauseState {
             paused: false,
             reason: None,

@@ -39,6 +39,32 @@ enum LogoAssets {
         return img
     }
 
+    /// Agent logo from `logos/agents/<name>.png` (512x512 RGBA).
+    @MainActor
+    private static var agentCache: [String: NSImage] = [:]
+
+    @MainActor
+    static func agentIcon(name: String?) -> NSImage? {
+        guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        if let cached = agentCache[raw] {
+            return cached
+        }
+        guard let dir = resourceBase()?.appendingPathComponent("agents") else { return nil }
+        let candidates = raw == "claude-code" ? ["claude-code", "claude"] : [raw]
+        for cand in candidates {
+            let url = dir.appendingPathComponent("\(cand).png")
+            if let img = NSImage(contentsOf: url) {
+                agentCache[raw] = img
+                return img
+            }
+        }
+        return nil
+    }
+
     /// Rounded-square tile icon (0..6 filled bars) for the popover header / Now Playing artwork.
     static func tileImage(filled count: Int, dark: Bool) -> NSImage? {
         let clamped = max(0, min(6, count))

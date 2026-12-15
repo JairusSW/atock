@@ -15,8 +15,8 @@ async fn main() -> Result<()> {
     let daemon = state::DaemonState::init(config.clone())?;
 
     eprintln!(
-        "atockd listening (host={}, slots={}, boot={})",
-        config.host.name, config.host.cpu_slots, daemon.boot_id
+        "atockd listening (host={}, boot={})",
+        config.host.name, daemon.boot_id
     );
 
     // Kick off scheduler for any persisted background tasks

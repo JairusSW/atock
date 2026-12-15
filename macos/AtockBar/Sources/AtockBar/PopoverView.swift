@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct PopoverView: View {
     @Bindable var store: DaemonStore
+    var scrollable: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -102,23 +103,29 @@ struct PopoverView: View {
         let isLocal = (host.host == store.cluster?.localHost)
         let queueItems = store.draggingId != nil ? store.localQueueOrder : host.queued
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if host.running.isEmpty && queueItems.isEmpty {
-                    idleQueueView(host)
-                } else {
-                    if !host.running.isEmpty {
-                        nowPlayingSection(host, isLocal: isLocal)
-                    }
-                    if !queueItems.isEmpty {
-                        upNextSection(host, items: queueItems, isLocal: isLocal)
-                    }
+        let content = VStack(alignment: .leading, spacing: 14) {
+            if host.running.isEmpty && queueItems.isEmpty {
+                idleQueueView(host)
+            } else {
+                if !host.running.isEmpty {
+                    nowPlayingSection(host, isLocal: isLocal)
+                }
+                if !queueItems.isEmpty {
+                    upNextSection(host, items: queueItems, isLocal: isLocal)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
         }
-        .frame(maxHeight: 380)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+
+        return Group {
+            if scrollable {
+                ScrollView { content }
+                    .frame(maxHeight: 380)
+            } else {
+                content
+            }
+        }
     }
 
     private func idleQueueView(_ host: HostSnapshot) -> some View {
@@ -137,7 +144,7 @@ struct PopoverView: View {
 
     private func nowPlayingSection(_ host: HostSnapshot, isLocal: Bool) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
-            Text("RUNNING")
+            Text(host.running.count > 1 ? "RUNNING (\(host.running.count))" : "RUNNING")
                 .font(.system(size: 9.5, weight: .semibold))
                 .tracking(0.6)
                 .foregroundStyle(.secondary)
@@ -254,7 +261,7 @@ struct PopoverView: View {
                 let est = host.queuedEstimates[String(task.id)]
                 let row = queueRow(task: task, est: est, isLocal: isLocal)
 
-                if isLocal {
+                if isLocal && scrollable {
                     row
                         .opacity(store.draggingId == task.id ? 0.35 : 1.0)
                         .onDrag {
@@ -274,6 +281,7 @@ struct PopoverView: View {
                 }
             }
         }
+        .modifier(ConditionalQueueDropModifier(enabled: scrollable, store: store))
     }
 
     private func queueRow(task: AtockTask, est: QueuedEstimate?, isLocal: Bool) -> some View {
@@ -373,7 +381,11 @@ struct PopoverView: View {
     private func minimalFooter(_ host: HostSnapshot) -> some View {
         HStack(spacing: 8) {
             if host.online {
-                Text("slots \(host.usedSlots)/\(host.cpuSlots)")
+                if host.running.isEmpty {
+                    Text("idle")
+                } else {
+                    Text("\(host.running.count) running")
+                }
                 if let v = host.vitals, !v.telemetryPaused, v.memTotalMb > 0 {
                     Text("·")
                     Text(String(format: "%.0f%%", v.cpuPct))
@@ -419,6 +431,10 @@ struct QueueDropDelegate: DropDelegate {
     let target: AtockTask
     let store: DaemonStore
 
+    func validateDrop(info: DropInfo) -> Bool {
+        store.draggingId != nil
+    }
+
     func dropEntered(info: DropInfo) {
         guard let dragId = store.draggingId,
               dragId != target.id,
@@ -431,6 +447,9 @@ struct QueueDropDelegate: DropDelegate {
             let moved = store.localQueueOrder.remove(at: fromIndex)
             store.localQueueOrder.insert(moved, at: toIndex)
         }
+        // Commit immediately on swap so even if the user releases slightly outside the row,
+        // the new order is persisted right away!
+        store.reorderQueue(taskIds: store.localQueueOrder.map(\.id))
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
@@ -445,82 +464,58 @@ struct QueueDropDelegate: DropDelegate {
     }
 }
 
-// MARK: - Minimal Agent Logo Marks
+struct ConditionalQueueDropModifier: ViewModifier {
+    let enabled: Bool
+    let store: DaemonStore
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrop(of: [UTType.text], delegate: QueueContainerDropDelegate(store: store))
+        } else {
+            content
+        }
+    }
+}
+
+struct QueueContainerDropDelegate: DropDelegate {
+    let store: DaemonStore
+
+    func validateDrop(info: DropInfo) -> Bool {
+        store.draggingId != nil
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let finalOrder = store.localQueueOrder
+        store.draggingId = nil
+        store.reorderQueue(taskIds: finalOrder.map(\.id))
+        return true
+    }
+}
+
+// MARK: - Agent Logo Marks (from logos/agents/)
 
 struct AgentIconView: View {
     let agent: String?
 
     var body: some View {
-        let key = (agent ?? "").lowercased()
         ZStack {
-            switch key {
-            case "claude":
-                ClaudeStarburstShape()
-                    .stroke(Color(red: 0.85, green: 0.47, blue: 0.34), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    .frame(width: 13, height: 13)
-            case "gemini", "antigravity":
-                GeminiSparkleShape()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.29, green: 0.56, blue: 0.98), Color(red: 0.62, green: 0.44, blue: 0.98)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 13, height: 13)
-            case "codex":
-                Image(systemName: "hexagon")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.16, green: 0.72, blue: 0.56))
-            case "opencode":
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            case "cursor":
-                Image(systemName: "cursorarrow")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.8))
-            default:
+            if let img = LogoAssets.agentIcon(name: agent) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 15, height: 15)
+                    .clipShape(RoundedRectangle(cornerRadius: 3.5))
+            } else {
                 Image(systemName: "terminal")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
             }
         }
         .frame(width: 16, height: 16)
-    }
-}
-
-/// Four-point concave sparkle (Gemini / Antigravity)
-struct GeminiSparkleShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let cx = rect.midX
-        let cy = rect.midY
-        let rx = rect.width / 2
-        let ry = rect.height / 2
-        var p = Path()
-        p.move(to: CGPoint(x: cx, y: rect.minY))
-        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: cy), control: CGPoint(x: cx + rx * 0.12, y: cy - ry * 0.12))
-        p.addQuadCurve(to: CGPoint(x: cx, y: rect.maxY), control: CGPoint(x: cx + rx * 0.12, y: cy + ry * 0.12))
-        p.addQuadCurve(to: CGPoint(x: rect.minX, y: cy), control: CGPoint(x: cx - rx * 0.12, y: cy + ry * 0.12))
-        p.addQuadCurve(to: CGPoint(x: cx, y: rect.minY), control: CGPoint(x: cx - rx * 0.12, y: cy - ry * 0.12))
-        p.closeSubpath()
-        return p
-    }
-}
-
-/// 8-ray starburst (Claude)
-struct ClaudeStarburstShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let cx = rect.midX
-        let cy = rect.midY
-        let r = min(rect.width, rect.height) / 2
-        var p = Path()
-        for i in 0..<8 {
-            let angle = Double(i) * (.pi / 4.0)
-            let inner = r * 0.22
-            p.move(to: CGPoint(x: cx + cos(angle) * inner, y: cy + sin(angle) * inner))
-            p.addLine(to: CGPoint(x: cx + cos(angle) * r, y: cy + sin(angle) * r))
-        }
-        return p
     }
 }

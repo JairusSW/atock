@@ -107,6 +107,22 @@ pub fn signal_process_group(pgid: u32, sig: i32) {
     }
 }
 
+pub fn signal_target(pid: Option<u32>, pgid: Option<u32>, sig: i32) {
+    if let Some(g) = pgid {
+        if g > 0 {
+            signal_process_group(g, sig);
+            return;
+        }
+    }
+    if let Some(p) = pid {
+        if p > 0 {
+            unsafe {
+                libc::kill(p as libc::pid_t, sig);
+            }
+        }
+    }
+}
+
 pub fn is_zombie(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
