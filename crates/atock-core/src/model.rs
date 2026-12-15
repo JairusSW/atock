@@ -101,6 +101,10 @@ pub struct TaskSpec {
     pub client_pid: Option<u32>,
     pub stall_timeout_secs: Option<u64>,
     #[serde(default)]
+    pub max_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub kill_after_secs: Option<u64>,
+    #[serde(default)]
     pub agent: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
 }
@@ -137,6 +141,14 @@ pub struct Task {
     pub eta_source: EtaSource,
     pub cooldown_secs: u64,
     pub stall_timeout_secs: u64,
+    #[serde(default)]
+    pub max_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub kill_after_secs: Option<u64>,
+    #[serde(default)]
+    pub over_max_warned_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub over_max_killed: bool,
     #[serde(default)]
     pub agent: Option<String>,
     pub enqueued_at: DateTime<Utc>,
@@ -185,6 +197,15 @@ pub struct QueuedEstimate {
     pub position: usize,
     pub effective_priority: i32,
     pub wait_secs: u64,
+    /// Portion of `wait_secs` spent waiting for currently running task(s) to finish.
+    #[serde(default)]
+    pub active_remaining_secs: u64,
+    /// Portion of `wait_secs` spent waiting for earlier queued task(s) ahead of this one.
+    #[serde(default)]
+    pub queue_wait_secs: u64,
+    /// True when the host is currently paused and this ETA assumes it resumes now.
+    #[serde(default)]
+    pub paused_assumption: bool,
     pub est_start_at: DateTime<Utc>,
     pub est_finish_at: DateTime<Utc>,
     pub backfilled: bool,
@@ -212,11 +233,16 @@ pub struct HostVitals {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PauseState {
     pub paused: bool,
+    /// When set alongside `paused = true`, tasks with `id <= drain_cutoff_id` may still dispatch
+    /// and finish ("pause after queue"), while any newly queued tasks (`id > cutoff`) are held.
+    #[serde(default)]
+    pub drain_cutoff_id: Option<u64>,
     pub reason: Option<String>,
     pub since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostSnapshot {
     pub host: String,
     pub label: Option<String>,
@@ -238,6 +264,36 @@ pub struct HostSnapshot {
     pub headline_wait_secs: u64,
     pub cooldown_remaining_secs: u64,
     pub recovered_on_boot: usize,
+}
+
+impl Default for HostSnapshot {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            label: None,
+            tags: Vec::new(),
+            online: false,
+            transport: None,
+            updated_at: Utc::now(),
+            boot_id: String::new(),
+            pause: PauseState {
+                paused: false,
+                drain_cutoff_id: None,
+                reason: None,
+                since: None,
+            },
+            vitals: None,
+            running: Vec::new(),
+            running_estimates: BTreeMap::new(),
+            queued: Vec::new(),
+            queued_estimates: BTreeMap::new(),
+            recent: Vec::new(),
+            next_slot_eta: BTreeMap::new(),
+            headline_wait_secs: 0,
+            cooldown_remaining_secs: 0,
+            recovered_on_boot: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -49,6 +49,13 @@ pub enum DaemonExecMsg {
     Grant {
         task_id: u64,
         token: String,
+        #[serde(default)]
+        log_path: Option<String>,
+    },
+    Warning {
+        task_id: u64,
+        code: String,
+        message: String,
     },
     Cancelled {
         task_id: u64,
@@ -90,6 +97,8 @@ pub struct EditTaskRequest {
     pub eta_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
     pub stall_timeout_secs: Option<u64>,
+    pub max_duration_secs: Option<u64>,
+    pub kill_after_secs: Option<u64>,
     /// `Some(true)` = force exclusive, `Some(false)` = allow parallel.
     pub exclusive: Option<bool>,
     /// Replace `--after` dependencies when `Some`.
@@ -108,6 +117,8 @@ pub struct CancelRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PauseRequest {
     pub reason: Option<String>,
+    #[serde(default)]
+    pub drain: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +135,12 @@ pub struct TaskEtaRow {
     pub task: Task,
     pub position: usize,
     pub wait_secs: u64,
+    #[serde(default)]
+    pub active_remaining_secs: u64,
+    #[serde(default)]
+    pub queue_wait_secs: u64,
+    #[serde(default)]
+    pub paused_assumption: bool,
     pub est_start_at: chrono::DateTime<chrono::Utc>,
     pub est_finish_at: chrono::DateTime<chrono::Utc>,
     pub blocked_by: Option<String>,
@@ -140,4 +157,18 @@ pub struct ApiError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerEventEnvelope {
     pub snapshot: HostSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskAlert {
+    pub kind: String,
+    pub host: String,
+    pub task_id: u64,
+    pub category: String,
+    pub agent: Option<String>,
+    pub cwd: String,
+    pub description: String,
+    pub elapsed_secs: u64,
+    pub message: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
 }

@@ -10,12 +10,16 @@ pub struct SchedulerContext<'a> {
     pub config: &'a Config,
     pub now: DateTime<Utc>,
     pub paused: bool,
+    /// If set while `paused == true`, tasks with `id <= cutoff` may still start ("pause after queue").
+    pub drain_cutoff_id: Option<u64>,
     /// Timestamp when the most recent task ended on this host (for cooldown enforcement).
     pub last_task_ended_at: Option<DateTime<Utc>>,
     /// Map of category -> project_key of the most recently dispatched task (for round-robin fairness).
     pub last_project_by_cat: &'a HashMap<String, String>,
     /// Terminal task states for dependency resolution (`--after`).
     pub terminal_states: &'a HashMap<u64, TaskState>,
+    /// Human-readable failure/cancel reasons for terminal tasks (propagated to cancelled `--after` dependents).
+    pub terminal_reasons: &'a HashMap<u64, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,8 +276,13 @@ pub fn decide_dispatch(
         for dep_id in &t.after {
             if let Some(state) = ctx.terminal_states.get(dep_id) {
                 if state.is_terminal() && *state != TaskState::Completed {
+                    let detail = ctx
+                        .terminal_reasons
+                        .get(dep_id)
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
                     failed_dep = Some(format!(
-                        "dependency #{dep_id} ended with {state:?}"
+                        "prerequisite #{dep_id} {state:?}{detail}"
                     ));
                     break;
                 }
@@ -286,12 +295,31 @@ pub fn decide_dispatch(
         eligible.push(SimTask::from_task(t, ctx.config));
     }
 
-    if ctx.paused || eligible.is_empty() {
+    if eligible.is_empty() {
         return DispatchDecision {
             to_start: Vec::new(),
             to_cancel_failed_dep,
             next_wake_in_secs: None,
         };
+    }
+
+    if ctx.paused {
+        if let Some(cutoff) = ctx.drain_cutoff_id {
+            eligible.retain(|t| t.id <= cutoff);
+            if eligible.is_empty() {
+                return DispatchDecision {
+                    to_start: Vec::new(),
+                    to_cancel_failed_dep,
+                    next_wake_in_secs: None,
+                };
+            }
+        } else {
+            return DispatchDecision {
+                to_start: Vec::new(),
+                to_cancel_failed_dep,
+                next_wake_in_secs: None,
+            };
+        }
     }
 
     let mut sim_running: Vec<SimTask> = running
@@ -483,11 +511,24 @@ fn run_simulation(
         sim_queued.push(p);
     }
 
+    // Snapshot initial running tasks so we can split each queued task's wait into
+    // `active_remaining_secs` (waiting for currently running work) + `queue_wait_secs` (downstream queue).
+    let initial_running = sim_running.clone();
+
     // Capture initial blocking reason at real `ctx.now`
     let mut initial_block_reason: HashMap<u64, Option<String>> = HashMap::new();
+    let mut initial_active_rem: HashMap<u64, u64> = HashMap::new();
     for t in &sim_queued {
-        if ctx.paused {
-            initial_block_reason.insert(t.id, Some("host paused".to_string()));
+        let shadow = shadow_start_time(t, &initial_running, ctx.now);
+        let active_rem = (shadow - ctx.now).num_seconds().max(0) as u64;
+        initial_active_rem.insert(t.id, active_rem);
+
+        let held_by_pause = ctx.paused
+            && ctx
+                .drain_cutoff_id
+                .map_or(true, |cutoff| t.id > cutoff);
+        if held_by_pause {
+            initial_block_reason.insert(t.id, Some("host paused (assumes resume)".to_string()));
         } else {
             match can_start_now(t, &sim_running, ctx.now, last_ended, &terminal) {
                 Ok(()) => {
@@ -563,6 +604,12 @@ fn run_simulation(
                             probe_wait = Some(wait_secs);
                         } else {
                             dispatch_order += 1;
+                            let active_rem = initial_active_rem
+                                .get(&cand.id)
+                                .copied()
+                                .unwrap_or(0)
+                                .min(wait_secs);
+                            let queue_wait = wait_secs.saturating_sub(active_rem);
                             results.insert(
                                 cand.id,
                                 QueuedEstimate {
@@ -570,6 +617,9 @@ fn run_simulation(
                                     position: dispatch_order,
                                     effective_priority: cand.effective_prio(ctx.now, ctx.last_project_by_cat),
                                     wait_secs,
+                                    active_remaining_secs: active_rem,
+                                    queue_wait_secs: queue_wait,
+                                    paused_assumption: ctx.paused,
                                     est_start_at: sim_now,
                                     est_finish_at: est_finish,
                                     backfilled,
@@ -629,6 +679,9 @@ fn run_simulation(
                             position: dispatch_order,
                             effective_priority: t.effective_prio(ctx.now, ctx.last_project_by_cat),
                             wait_secs: 0,
+                            active_remaining_secs: 0,
+                            queue_wait_secs: 0,
+                            paused_assumption: ctx.paused,
                             est_start_at: sim_now,
                             est_finish_at: sim_now
                                 + Duration::seconds(t.est_duration_secs as i64),
@@ -685,6 +738,10 @@ mod tests {
             eta_source: EtaSource::Explicit,
             cooldown_secs: 0,
             stall_timeout_secs: 300,
+            max_duration_secs: None,
+            kill_after_secs: None,
+            over_max_warned_at: None,
+            over_max_killed: false,
             agent: None,
             enqueued_at: Utc::now(),
             started_at: None,
@@ -709,13 +766,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: None,
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         let q = vec![
@@ -733,13 +793,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: None,
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         let mut running_build = make_task(1, "build", Priority::NORMAL, 180, "/a");
@@ -767,13 +830,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: Some(now - Duration::seconds(2)),
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         let mut bench = make_task(1, "bench", Priority::NORMAL, 60, "/a");
@@ -793,13 +859,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: None,
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         let mut t1 = make_task(1, "timing", Priority::NORMAL, 100, "/a");
@@ -820,13 +889,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: None,
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         let q = vec![
@@ -847,13 +919,16 @@ mod tests {
         let now = Utc::now();
         let last_proj = HashMap::new();
         let terminal = HashMap::new();
+        let reasons = HashMap::new();
         let ctx = SchedulerContext {
             config: &cfg,
             now,
             paused: false,
+            drain_cutoff_id: None,
             last_task_ended_at: None,
             last_project_by_cat: &last_proj,
             terminal_states: &terminal,
+            terminal_reasons: &reasons,
         };
 
         // A `bench` explicitly marked --parallel can run alongside a `build`
@@ -869,5 +944,47 @@ mod tests {
         let test = make_task(4, "test", Priority::NORMAL, 60, "/d");
         let dec2 = decide_dispatch(&[], &[ex_build, test], &ctx);
         assert_eq!(dec2.to_start, vec![3]);
+    }
+
+    #[test]
+    fn splits_active_remaining_from_queue_wait_and_flags_paused_and_dep_reason() {
+        let cfg = Config::default();
+        let now = Utc::now();
+        let last_proj = HashMap::new();
+        let mut terminal = HashMap::new();
+        let mut reasons = HashMap::new();
+        terminal.insert(99, TaskState::Failed);
+        reasons.insert(99, "exit 1 (assertion failed)".to_string());
+
+        let mut active = make_task(1, "bench", Priority::NORMAL, 120, "/a");
+        active.state = TaskState::Running;
+        active.started_at = Some(now - Duration::seconds(20)); // 100s remaining
+
+        let q1 = make_task(2, "bench", Priority::HIGH, 180, "/b");
+        let q2 = make_task(3, "bench", Priority::NORMAL, 60, "/c");
+        let mut dep_task = make_task(4, "build", Priority::NORMAL, 30, "/d");
+        dep_task.after = vec![99];
+
+        let ctx_paused = SchedulerContext {
+            config: &cfg,
+            now,
+            paused: true,
+            drain_cutoff_id: None,
+            last_task_ended_at: None,
+            last_project_by_cat: &last_proj,
+            terminal_states: &terminal,
+            terminal_reasons: &reasons,
+        };
+
+        let sim = simulate(&[active.clone()], &[q1.clone(), q2.clone()], &ctx_paused);
+        let e2 = &sim.queued_estimates[&3];
+        assert_eq!(e2.active_remaining_secs, 100);
+        assert_eq!(e2.queue_wait_secs, 180);
+        assert_eq!(e2.wait_secs, 280);
+        assert!(e2.paused_assumption);
+
+        let dec = decide_dispatch(&[active], &[dep_task], &ctx_paused);
+        assert_eq!(dec.to_cancel_failed_dep.len(), 1);
+        assert!(dec.to_cancel_failed_dep[0].1.contains("exit 1 (assertion failed)"));
     }
 }

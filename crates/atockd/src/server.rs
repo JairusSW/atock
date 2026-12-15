@@ -8,7 +8,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -39,6 +39,7 @@ pub fn build_router(daemon: Arc<DaemonState>, require_auth: bool) -> Router {
         .route("/v1/cluster", get(get_cluster))
         .route("/v1/events", get(events_local))
         .route("/v1/cluster/events", get(events_cluster))
+        .route("/v1/alerts", get(events_alerts))
         .route("/v1/eta", get(get_eta))
         .route("/v1/tasks", post(submit_bg))
         .route("/v1/tasks/{id}", get(get_task).patch(edit_task))
@@ -49,6 +50,13 @@ pub fn build_router(daemon: Arc<DaemonState>, require_auth: bool) -> Router {
         .route("/v1/queue/reorder", post(reorder_queue))
         .route("/v1/host/pause", post(pause_host))
         .route("/v1/host/resume", post(resume_host))
+        // Local UI proxy routes to control any configured peer (using local daemon's cluster token)
+        .route("/v1/peers/{host}/tasks/{id}/cancel", post(proxy_peer_cancel))
+        .route("/v1/peers/{host}/tasks/{id}/edit", post(proxy_peer_edit))
+        .route("/v1/peers/{host}/tasks/{id}/logs", get(proxy_peer_logs))
+        .route("/v1/peers/{host}/queue/reorder", post(proxy_peer_reorder))
+        .route("/v1/peers/{host}/host/pause", post(proxy_peer_pause))
+        .route("/v1/peers/{host}/host/resume", post(proxy_peer_resume))
         .with_state(st)
 }
 
@@ -155,6 +163,22 @@ async fn events_cluster(State(st): State<ApiState>, headers: HeaderMap) -> Respo
         .into_response()
 }
 
+async fn events_alerts(State(st): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let rx = st.daemon.alert_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|res| match res {
+        Ok(alert) => Some(Ok::<Event, Infallible>(
+            Event::default().data(serde_json::to_string(&alert).unwrap_or_default()),
+        )),
+        Err(_) => None,
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 #[derive(Deserialize)]
 struct EtaParams {
     cwd: Option<String>,
@@ -198,6 +222,9 @@ async fn get_eta(
                     task: t.clone(),
                     position: est.position,
                     wait_secs: est.wait_secs,
+                    active_remaining_secs: est.active_remaining_secs,
+                    queue_wait_secs: est.queue_wait_secs,
+                    paused_assumption: est.paused_assumption,
                     est_start_at: est.est_start_at,
                     est_finish_at: est.est_finish_at,
                     blocked_by: est.blocked_by.clone(),
@@ -250,10 +277,16 @@ async fn get_task(
     }
 }
 
+#[derive(Deserialize)]
+struct LogParams {
+    tail: Option<usize>,
+}
+
 async fn get_task_logs(
     State(st): State<ApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
+    Query(q): Query<LogParams>,
 ) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
@@ -261,15 +294,20 @@ async fn get_task_logs(
     match st.daemon.get_task(id).await {
         Ok(Some(t)) => {
             let Some(path) = t.log_path else {
-                return api_err(
-                    StatusCode::NOT_FOUND,
-                    "no_logs",
-                    "foreground tasks stream directly to their terminal and have no daemon log file",
-                );
+                return (StatusCode::OK, "(no log captured for this task)\n").into_response();
             };
             match std::fs::read_to_string(&path) {
-                Ok(content) => (StatusCode::OK, content).into_response(),
-                Err(e) => api_err(StatusCode::NOT_FOUND, "log_missing", e.to_string()),
+                Ok(content) => {
+                    let out = if let Some(n) = q.tail {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let start = lines.len().saturating_sub(n);
+                        lines[start..].join("\n")
+                    } else {
+                        content
+                    };
+                    (StatusCode::OK, out).into_response()
+                }
+                Err(_) => (StatusCode::OK, "(no output yet)\n").into_response(),
             }
         }
         Ok(None) => api_err(StatusCode::NOT_FOUND, "not_found", format!("task #{id} not found")),
@@ -344,7 +382,7 @@ async fn pause_host(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    match st.daemon.set_paused(true, req.reason).await {
+    match st.daemon.set_paused(true, req.drain, req.reason).await {
         Ok(p) => Json(p).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, "pause_error", e.to_string()),
     }
@@ -354,10 +392,190 @@ async fn resume_host(State(st): State<ApiState>, headers: HeaderMap) -> Response
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    match st.daemon.set_paused(false, None).await {
+    match st.daemon.set_paused(false, false, None).await {
         Ok(p) => Json(p).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, "resume_error", e.to_string()),
     }
+}
+
+async fn forward_to_peer(
+    st: &ApiState,
+    host: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Response {
+    let Some(peer) = st.daemon.config.peers.get(host) else {
+        return api_err(StatusCode::NOT_FOUND, "unknown_peer", format!("unknown peer '{host}'"));
+    };
+    let Some(ref direct) = peer.direct else {
+        return api_err(StatusCode::BAD_REQUEST, "no_direct_url", format!("peer '{host}' has no direct URL"));
+    };
+    let url = format!("{}{}", direct.trim_end_matches('/'), path);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match client
+        .post(&url)
+        .bearer_auth(&st.daemon.token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let txt = resp.text().await.unwrap_or_default();
+            (status, txt).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, "peer_unreachable", e.to_string()),
+    }
+}
+
+async fn proxy_peer_cancel(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath((host, id)): AxumPath<(String, u64)>,
+    Json(req): Json<CancelRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.cancel_task(id, req.force, req.reason).await {
+            Ok(t) => Json(t).into_response(),
+            Err(e) => api_err(StatusCode::BAD_REQUEST, "cancel_error", e.to_string()),
+        };
+    }
+    forward_to_peer(
+        &st,
+        &host,
+        &format!("/v1/tasks/{id}/cancel"),
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn proxy_peer_edit(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath((host, id)): AxumPath<(String, u64)>,
+    Json(req): Json<EditTaskRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.edit_task(id, req).await {
+            Ok(t) => Json(t).into_response(),
+            Err(e) => api_err(StatusCode::BAD_REQUEST, "edit_error", e.to_string()),
+        };
+    }
+    forward_to_peer(
+        &st,
+        &host,
+        &format!("/v1/tasks/{id}/edit"),
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn proxy_peer_logs(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath((host, id)): AxumPath<(String, u64)>,
+    Query(q): Query<LogParams>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return get_task_logs(State(st), headers, AxumPath(id), Query(q)).await;
+    }
+    let Some(peer) = st.daemon.config.peers.get(&host) else {
+        return api_err(StatusCode::NOT_FOUND, "unknown_peer", format!("unknown peer '{host}'"));
+    };
+    let Some(ref direct) = peer.direct else {
+        return api_err(StatusCode::BAD_REQUEST, "no_direct_url", format!("peer '{host}' has no direct URL"));
+    };
+    let tail_q = q.tail.map(|n| format!("?tail={n}")).unwrap_or_default();
+    let url = format!("{}/v1/tasks/{id}/logs{tail_q}", direct.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match client.get(&url).bearer_auth(&st.daemon.token).send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let txt = resp.text().await.unwrap_or_default();
+            (status, txt).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, "peer_unreachable", e.to_string()),
+    }
+}
+
+async fn proxy_peer_reorder(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(host): AxumPath<String>,
+    Json(req): Json<ReorderQueueRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.reorder_queue(&req.task_ids).await {
+            Ok(t) => Json(t).into_response(),
+            Err(e) => api_err(StatusCode::BAD_REQUEST, "reorder_error", e.to_string()),
+        };
+    }
+    forward_to_peer(
+        &st,
+        &host,
+        "/v1/queue/reorder",
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn proxy_peer_pause(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(host): AxumPath<String>,
+    Json(req): Json<PauseRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.set_paused(true, req.drain, req.reason).await {
+            Ok(p) => Json(p).into_response(),
+            Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, "pause_error", e.to_string()),
+        };
+    }
+    forward_to_peer(
+        &st,
+        &host,
+        "/v1/host/pause",
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn proxy_peer_resume(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(host): AxumPath<String>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.set_paused(false, false, None).await {
+            Ok(p) => Json(p).into_response(),
+            Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, "resume_error", e.to_string()),
+        };
+    }
+    forward_to_peer(&st, &host, "/v1/host/resume", serde_json::json!({})).await
 }
 
 /// Serve local Unix socket for `atock` foreground `ClientExec` handshake & heartbeats.

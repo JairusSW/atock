@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+struct ContextMenuTarget: Sendable {
+    let host: HostSnapshot
+    let task: AtockTask
+    let isRunning: Bool
+}
+
 @MainActor
 @Observable
 final class DaemonStore {
@@ -9,12 +15,16 @@ final class DaemonStore {
     var selectedHost: String?
     var localQueueOrder: [AtockTask] = []
     var draggingId: UInt64?
+    var dropSplitTargetId: UInt64?
     var hoveredTaskId: UInt64?
     var expandedTaskId: UInt64?
+    var contextMenu: ContextMenuTarget?
+    var hoveredMenuItem: String?
     var onStatusChange: (() -> Void)?
 
     private let baseURL: String
     private var sseTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
 
     init(baseURL: String = "http://127.0.0.1:9742") {
         self.baseURL = baseURL
@@ -34,9 +44,42 @@ final class DaemonStore {
 
     func start() {
         sseTask?.cancel()
+        pollTask?.cancel()
         sseTask = Task { [weak self] in
             guard let self else { return }
             await self.streamLoop()
+        }
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            await self.periodicRefreshLoop()
+        }
+    }
+
+    /// Periodic 10s snapshot refresh alongside SSE so UI stays fresh across sleep/wake.
+    private func periodicRefreshLoop() async {
+        let decoder = JSONDecoder()
+        let url = URL(string: "\(baseURL)/v1/cluster")!
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(10))
+            if Task.isCancelled { break }
+            do {
+                let (data, response) = try await URLSession.shared.data(from: url)
+                if let http = response as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   let snap = try? decoder.decode(ClusterSnapshot.self, from: data) {
+                    self.connected = true
+                    self.cluster = snap
+                    if self.selectedHost == nil {
+                        self.selectedHost = snap.localHost
+                    }
+                    if self.draggingId == nil {
+                        self.localQueueOrder = self.activeHostSnapshot?.queued ?? []
+                    }
+                    self.onStatusChange?()
+                }
+            } catch {
+                // SSE loop handles reconnect state
+            }
         }
     }
 
@@ -84,10 +127,13 @@ final class DaemonStore {
         }
     }
 
-    func togglePauseLocal() {
-        guard let local = localSnapshot else { return }
-        let path = local.pause.paused ? "/v1/host/resume" : "/v1/host/pause"
-        let body: [String: String?] = local.pause.paused ? [:] : ["reason": "paused from menu bar"]
+    func setPaused(host: HostSnapshot, paused: Bool, drain: Bool = false) {
+        let isLocal = (host.host == cluster?.localHost)
+        let action = paused ? "pause" : "resume"
+        let path = isLocal ? "/v1/host/\(action)" : "/v1/peers/\(host.host)/host/\(action)"
+        let body: [String: Any] = paused
+            ? ["drain": drain, "reason": drain ? "draining queue" : "paused from menu bar"]
+            : [:]
         postJSON(path: path, body: body)
     }
 
@@ -95,12 +141,43 @@ final class DaemonStore {
         postJSON(path: "/v1/tasks/\(taskId)/priority", body: ["priority": priority])
     }
 
-    func reorderQueue(taskIds: [UInt64]) {
-        postJSON(path: "/v1/queue/reorder", body: ["task_ids": taskIds])
+    func reorderQueue(host: String, taskIds: [UInt64]) {
+        let isLocal = (host == cluster?.localHost)
+        let path = isLocal ? "/v1/queue/reorder" : "/v1/peers/\(host)/queue/reorder"
+        postJSON(path: path, body: ["task_ids": taskIds])
     }
 
-    func cancelTask(taskId: UInt64, force: Bool) {
-        postJSON(path: "/v1/tasks/\(taskId)/cancel", body: ["force": force, "reason": "cancelled from menu bar"] as [String: Any])
+    func cancelTask(host: String, taskId: UInt64, force: Bool) {
+        let isLocal = (host == cluster?.localHost)
+        let path = isLocal
+            ? "/v1/tasks/\(taskId)/cancel"
+            : "/v1/peers/\(host)/tasks/\(taskId)/cancel"
+        postJSON(
+            path: path,
+            body: ["force": force, "reason": force ? "force killed from menu bar" : "cancelled from menu bar"] as [String: Any]
+        )
+    }
+
+    func editTask(host: String, taskId: UInt64, fields: [String: Any]) {
+        let isLocal = (host == cluster?.localHost)
+        let path = isLocal
+            ? "/v1/tasks/\(taskId)/edit"
+            : "/v1/peers/\(host)/tasks/\(taskId)/edit"
+        postJSON(path: path, body: fields)
+    }
+
+    func fetchLogs(host: String, taskId: UInt64, tail: Int = 300) async -> String {
+        let isLocal = (host == cluster?.localHost)
+        let path = isLocal
+            ? "/v1/tasks/\(taskId)/logs?tail=\(tail)"
+            : "/v1/peers/\(host)/tasks/\(taskId)/logs?tail=\(tail)"
+        guard let url = URL(string: "\(baseURL)\(path)") else { return "" }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch {
+            return "(failed to fetch output: \(error.localizedDescription))"
+        }
     }
 
     private func postJSON(path: String, body: Any) {

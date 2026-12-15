@@ -33,13 +33,18 @@ pub fn print_host_section(host: &HostSnapshot, is_local: bool, cwd_filter: Optio
         let ago = (chrono::Utc::now() - host.updated_at).num_seconds().max(0) as u64;
         ui::dim(&format!("offline (last seen {} ago)", format_duration(ago)))
     } else if host.pause.paused {
+        let mode = if host.pause.drain_cutoff_id.is_some() {
+            "draining queue"
+        } else {
+            "paused"
+        };
         let r = host
             .pause
             .reason
             .as_deref()
             .map(|s| format!(": {s}"))
             .unwrap_or_default();
-        ui::yellow(&format!("paused{r}"))
+        ui::yellow(&format!("{mode}{r}"))
     } else {
         let next = if host.headline_wait_secs == 0 {
             ui::green("free")
@@ -155,11 +160,12 @@ pub fn print_host_section(host: &HostSnapshot, is_local: bool, cwd_filter: Optio
             let qest = host.queued_estimates.get(&t.id);
             let (pos, eta, extra) = match qest {
                 Some(e) => {
-                    let wait = if e.wait_secs == 0 {
-                        ui::green("next")
-                    } else {
-                        ui::yellow(&format!("in ~{}", format_duration(e.wait_secs)))
-                    };
+                    let wait = format_eta_breakdown(
+                        e.wait_secs,
+                        e.active_remaining_secs,
+                        e.queue_wait_secs,
+                        e.paused_assumption,
+                    );
                     let mut tags = Vec::new();
                     if e.backfilled {
                         tags.push("backfill".to_string());
@@ -216,13 +222,19 @@ pub fn print_eta(eta: &EtaQueryResponse, cluster: &ClusterSnapshot) {
                 .as_deref()
                 .map(|r| ui::dim(&format!(" ({r})")))
                 .unwrap_or_default();
+            let start_str = format_eta_breakdown(
+                row.wait_secs,
+                row.active_remaining_secs,
+                row.queue_wait_secs,
+                row.paused_assumption,
+            );
             println!(
-                "  {} {}  {} {}  starts in {}  finishes in ~{}{}",
+                "  {} {}  {} {}  starts {}  finishes in ~{}{}",
                 ui::dim(&format!("#{} pos {}", row.task.id, row.position)),
                 cat_badge(&row.task.category),
                 prio_badge(row.task.priority.0),
                 truncate(&row.task.display_name(), 40),
-                ui::yellow(&format_duration(row.wait_secs)),
+                start_str,
                 format_duration(row.wait_secs + row.task.est_duration_secs),
                 reason,
             );
@@ -282,12 +294,23 @@ pub fn print_task_inspect(task: &Task) {
         let deps: Vec<String> = task.after.iter().map(|i| format!("#{i}")).collect();
         ui::detail("after", &deps.join(", "));
     }
+    if let Some(ex) = task.exclusive_override {
+        ui::detail("mode", if ex { "exclusive (--exclusive)" } else { "parallel (--parallel)" });
+    }
     ui::detail(
         "est",
         &format!("{} ({:?})", format_duration(task.est_duration_secs), task.eta_source),
     );
     if task.cooldown_secs > 0 {
         ui::detail("cooldown", &format_duration(task.cooldown_secs));
+    }
+    if let Some(m) = task.max_duration_secs {
+        let grace = match task.kill_after_secs {
+            Some(u64::MAX) => "warn only".to_string(),
+            Some(g) => format!("kill after +{}", format_duration(g)),
+            None => format!("kill after +{}", format_duration((m / 2).max(60))),
+        };
+        ui::detail("max", &format!("{} ({grace})", format_duration(m)));
     }
     ui::detail("enqueued", &task.enqueued_at.to_rfc3339());
     if let Some(s) = task.started_at {
@@ -380,6 +403,49 @@ pub fn print_waybar(cluster: &ClusterSnapshot) {
         "class": class,
     });
     println!("{}", serde_json::to_string(&payload).unwrap_or_default());
+}
+
+fn format_eta_breakdown(
+    wait_secs: u64,
+    active_remaining_secs: u64,
+    queue_wait_secs: u64,
+    paused_assumption: bool,
+) -> String {
+    let prefix = if paused_assumption { "if resumed: " } else { "" };
+    if wait_secs == 0 {
+        return if paused_assumption {
+            ui::yellow("if resumed: next")
+        } else {
+            ui::green("next")
+        };
+    }
+    let breakdown = if active_remaining_secs > 0 && queue_wait_secs > 0 {
+        format!(
+            " {}",
+            ui::dim(&format!(
+                "[active {} + queue {}]",
+                format_duration(active_remaining_secs),
+                format_duration(queue_wait_secs)
+            ))
+        )
+    } else if active_remaining_secs > 0 {
+        format!(
+            " {}",
+            ui::dim(&format!("[active {}]", format_duration(active_remaining_secs)))
+        )
+    } else if queue_wait_secs > 0 {
+        format!(
+            " {}",
+            ui::dim(&format!("[queue {}]", format_duration(queue_wait_secs)))
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{}{}",
+        ui::yellow(&format!("{prefix}in ~{}", format_duration(wait_secs))),
+        breakdown
+    )
 }
 
 fn cat_badge(cat: &str) -> String {

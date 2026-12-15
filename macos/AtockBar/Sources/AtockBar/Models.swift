@@ -58,8 +58,14 @@ struct HostSnapshot: Codable, Identifiable, Sendable {
 
 struct PauseState: Codable, Sendable {
     let paused: Bool
+    let drainCutoffId: UInt64?
     let reason: String?
     let since: String?
+
+    enum CodingKeys: String, CodingKey {
+        case paused, reason, since
+        case drainCutoffId = "drain_cutoff_id"
+    }
 }
 
 struct HostVitals: Codable, Sendable {

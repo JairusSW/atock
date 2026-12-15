@@ -174,6 +174,7 @@ pub fn suggest_command(input: &str, candidates: &[&str]) -> Option<&'static str>
             "status" => Some("status"),
             "eta" => Some("eta"),
             "ls" => Some("ls"),
+            "edit" => Some("edit"),
             "prio" => Some("prio"),
             "cancel" => Some("cancel"),
             "inspect" => Some("inspect"),

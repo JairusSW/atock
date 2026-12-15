@@ -36,7 +36,7 @@ private func renderPreviewScreenshots(to outDir: String) {
                 transport: "local",
                 updatedAt: "2026-12-15T07:00:00Z",
                 bootId: "mac-boot",
-                pause: PauseState(paused: false, reason: nil, since: nil),
+                pause: PauseState(paused: false, drainCutoffId: nil, reason: nil, since: nil),
                 vitals: HostVitals(cpuPct: 42, memUsedMb: 18600, memTotalMb: 65536, loadAvg1m: 4.2, telemetryPaused: false),
                 running: [
                     AtockTask(
@@ -160,7 +160,7 @@ private func renderPreviewScreenshots(to outDir: String) {
                 transport: "direct",
                 updatedAt: "2026-12-15T07:00:00Z",
                 bootId: "remote-boot",
-                pause: PauseState(paused: false, reason: nil, since: nil),
+                pause: PauseState(paused: false, drainCutoffId: nil, reason: nil, since: nil),
                 vitals: HostVitals(cpuPct: 14, memUsedMb: 7100, memTotalMb: 24576, loadAvg1m: 2.1, telemetryPaused: false),
                 running: [],
                 runningEstimates: [:],
@@ -180,7 +180,7 @@ private func renderPreviewScreenshots(to outDir: String) {
                 transport: nil,
                 updatedAt: "2026-12-15T03:00:00Z",
                 bootId: "",
-                pause: PauseState(paused: false, reason: nil, since: nil),
+                pause: PauseState(paused: false, drainCutoffId: nil, reason: nil, since: nil),
                 vitals: nil,
                 running: [],
                 runningEstimates: [:],
@@ -374,6 +374,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.expandedTaskId = nil
         store.hoveredTaskId = nil
         store.draggingId = nil
+        store.dropSplitTargetId = nil
+        store.contextMenu = nil
+        store.hoveredMenuItem = nil
     }
 }
 

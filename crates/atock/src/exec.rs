@@ -19,8 +19,12 @@ pub struct RunOptions {
     pub eta_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
     pub stall_timeout_secs: Option<u64>,
+    pub max_duration_secs: Option<u64>,
+    pub kill_after_secs: Option<u64>,
     pub resources: Vec<String>,
     pub after: Vec<u64>,
+    pub before: Vec<u64>,
+    pub exclusive_override: Option<bool>,
     pub background: bool,
     pub allow_nested: bool,
     pub quiet: bool,
@@ -221,9 +225,13 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
         cooldown_secs: opts.cooldown_secs,
         resources: opts.resources,
         after: opts.after,
+        before: opts.before,
+        exclusive_override: opts.exclusive_override,
         mode: ExecutionMode::ClientExec,
         client_pid: Some(std::process::id()),
         stall_timeout_secs: opts.stall_timeout_secs,
+        max_duration_secs: opts.max_duration_secs,
+        kill_after_secs: opts.kill_after_secs,
         agent: detect_agent(opts.agent),
         env: None,
     };
@@ -244,7 +252,9 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     let is_tty = std::io::stderr().is_terminal();
     let mut task_id: u64 = 0;
     let token: String;
+    let grant_log_path: Option<String>;
     let mut showed_wait_line = false;
+    let mut last_wait_print: Option<(std::time::Instant, usize, u64, Option<String>)> = None;
 
     // Optional stdin-EOF disconnect monitor (used by non-TTY `--on <host>` so killing local client
     // immediately cancels or terminates the remote task even on SIGKILL).
@@ -323,6 +333,12 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
                         task_id = id;
                         if !opts.quiet && (wait_secs > 0 || blocked_by.is_some()) {
                             print_wait_status(id, position, wait_secs, blocked_by.as_deref(), is_tty);
+                            last_wait_print = Some((
+                                std::time::Instant::now(),
+                                position,
+                                wait_secs,
+                                blocked_by,
+                            ));
                             showed_wait_line = true;
                         }
                     }
@@ -333,21 +349,58 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
                         blocked_by,
                     } => {
                         if !opts.quiet && (showed_wait_line || wait_secs > 0 || blocked_by.is_some()) {
-                            print_wait_status(id, position, wait_secs, blocked_by.as_deref(), is_tty);
-                            showed_wait_line = true;
+                            let should_print = match &last_wait_print {
+                                None => true,
+                                Some((ts, prev_pos, prev_wait, prev_block)) => {
+                                    let elapsed = ts.elapsed();
+                                    let pos_or_reason_changed =
+                                        *prev_pos != position || prev_block != &blocked_by;
+                                    if is_tty {
+                                        pos_or_reason_changed || elapsed >= Duration::from_secs(1)
+                                    } else {
+                                        // Non-TTY (agents/pipes): rate-limit repeated queue lines!
+                                        // Only emit if position/reason changed (at most every 5s)
+                                        // or >= 30s passed with a meaningful (>= 15s) ETA shift.
+                                        (pos_or_reason_changed && elapsed >= Duration::from_secs(5))
+                                            || (elapsed >= Duration::from_secs(30)
+                                                && prev_wait.abs_diff(wait_secs) >= 15)
+                                    }
+                                }
+                            };
+                            if should_print {
+                                print_wait_status(
+                                    id,
+                                    position,
+                                    wait_secs,
+                                    blocked_by.as_deref(),
+                                    is_tty,
+                                );
+                                last_wait_print = Some((
+                                    std::time::Instant::now(),
+                                    position,
+                                    wait_secs,
+                                    blocked_by,
+                                ));
+                                showed_wait_line = true;
+                            }
                         }
                     }
                     DaemonExecMsg::Grant {
                         task_id: id,
                         token: tok,
+                        log_path,
                     } => {
                         task_id = id;
                         token = tok;
+                        grant_log_path = log_path;
                         if showed_wait_line && is_tty {
                             eprint!("\r\x1b[2K");
                             let _ = std::io::stderr().flush();
                         }
                         break;
+                    }
+                    DaemonExecMsg::Warning { message, .. } => {
+                        eprintln!("{} {}", ui::err_yellow("atock warning:"), message);
                     }
                     DaemonExecMsg::Cancelled { reason, .. } => {
                         if showed_wait_line && is_tty {
@@ -368,12 +421,28 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
         bail!("empty command");
     };
 
+    let is_any_tty = !opts.watch_stdin_eof
+        && (std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal());
+    let isolate_pgid = !is_any_tty;
+
+    // For non-TTY foreground tasks (all agents, scripts, and `--on remote`), tee stdout+stderr
+    // into `grant_log_path` so `atock logs <id>` and AtockBar can view live read-only output!
+    let tee_log = !is_any_tty && grant_log_path.is_some();
+
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)
         .env("ATOCK_TASK_ID", task_id.to_string())
-        .env("ATOCK_TOKEN", &token)
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+        .env("ATOCK_TOKEN", &token);
+
+    if tee_log {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    } else {
+        cmd.stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+    }
 
     // For non-interactive remote tasks (`--watch-stdin-eof`), wire child stdin to /dev/null
     // and disable git terminal prompts so prompts never trigger SIGTTIN (stopped/T).
@@ -383,12 +452,6 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     } else {
         cmd.stdin(std::process::Stdio::inherit());
     }
-
-    let is_any_tty = !opts.watch_stdin_eof
-        && (std::io::stdin().is_terminal()
-            || std::io::stdout().is_terminal()
-            || std::io::stderr().is_terminal());
-    let isolate_pgid = !is_any_tty;
 
     #[cfg(unix)]
     if isolate_pgid {
@@ -419,6 +482,55 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
 
     let child_pid = child.id().unwrap_or(0);
     let child_pgid = if isolate_pgid { child_pid } else { 0 };
+
+    // Spawn lightweight stdout/stderr tee tasks when log capture is active.
+    // Preserves separate stdout and stderr for the caller while recording a single combined read-only log.
+    let mut tee_handles = Vec::new();
+    if tee_log {
+        if let Some(ref lp) = grant_log_path {
+            let base_path = std::path::Path::new(lp);
+            if let Some(parent) = base_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(combined_file) = std::fs::File::create(lp) {
+                let shared_combined = Arc::new(std::sync::Mutex::new(combined_file));
+                if let Some(mut out) = child.stdout.take() {
+                    let combined = Arc::clone(&shared_combined);
+                    tee_handles.push(tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let mut real_out = tokio::io::stdout();
+                        while let Ok(n) = out.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let _ = real_out.write_all(&buf[..n]).await;
+                            let _ = real_out.flush().await;
+                            if let Ok(mut guard) = combined.lock() {
+                                let _ = std::io::Write::write_all(&mut *guard, &buf[..n]);
+                            }
+                        }
+                    }));
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let combined = Arc::clone(&shared_combined);
+                    tee_handles.push(tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let mut real_err = tokio::io::stderr();
+                        while let Ok(n) = err.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let _ = real_err.write_all(&buf[..n]).await;
+                            let _ = real_err.flush().await;
+                            if let Ok(mut guard) = combined.lock() {
+                                let _ = std::io::Write::write_all(&mut *guard, &buf[..n]);
+                            }
+                        }
+                    }));
+                }
+            }
+        }
+    }
     let _ = send_msg(
         &mut write_half,
         &ClientExecMsg::Started {
@@ -436,8 +548,22 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
     let mut hb_interval = tokio::time::interval(Duration::from_secs(10));
     hb_interval.tick().await; // skip immediate tick
 
+    // Keep reading daemon messages (e.g. --max / stall warnings) while child runs
+    let mut daemon_line = String::new();
     let exit_code = loop {
+        daemon_line.clear();
         tokio::select! {
+            res = reader.read_line(&mut daemon_line) => {
+                if let Ok(n) = res {
+                    if n > 0 {
+                        if let Ok(DaemonExecMsg::Warning { message, .. }) =
+                            serde_json::from_str::<DaemonExecMsg>(daemon_line.trim())
+                        {
+                            eprintln!("{} {}", ui::err_yellow("atock warning:"), message);
+                        }
+                    }
+                }
+            }
             status = child.wait() => {
                 let code = match status {
                     Ok(s) => {
@@ -491,6 +617,10 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
         }
     };
 
+    for h in tee_handles {
+        let _ = h.await;
+    }
+
     let _ = send_msg(
         &mut write_half,
         &ClientExecMsg::Finished { task_id, exit_code },
@@ -529,6 +659,18 @@ pub async fn run_remote_foreground(cfg: &Config, host: &str, opts: RunOptions) -
         remote_args.push("--stall".to_string());
         remote_args.push(format!("{s}s"));
     }
+    if let Some(m) = opts.max_duration_secs {
+        remote_args.push("--max".to_string());
+        remote_args.push(format!("{m}s"));
+    }
+    if let Some(ka) = opts.kill_after_secs {
+        if ka == u64::MAX {
+            remote_args.push("--no-kill".to_string());
+        } else {
+            remote_args.push("--kill-after".to_string());
+            remote_args.push(format!("{ka}s"));
+        }
+    }
     for r in opts.resources {
         remote_args.push("-r".to_string());
         remote_args.push(r);
@@ -536,6 +678,15 @@ pub async fn run_remote_foreground(cfg: &Config, host: &str, opts: RunOptions) -
     for a in opts.after {
         remote_args.push("--after".to_string());
         remote_args.push(a.to_string());
+    }
+    for b in opts.before {
+        remote_args.push("--before".to_string());
+        remote_args.push(b.to_string());
+    }
+    match opts.exclusive_override {
+        Some(true) => remote_args.push("--exclusive".to_string()),
+        Some(false) => remote_args.push("--parallel".to_string()),
+        None => {}
     }
     if opts.quiet {
         remote_args.push("-q".to_string());

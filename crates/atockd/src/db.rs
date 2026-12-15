@@ -206,6 +206,7 @@ impl Db {
         raw.and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(PauseState {
                 paused: false,
+                drain_cutoff_id: None,
                 reason: None,
                 since: None,
             })

@@ -91,18 +91,45 @@ async fn stream_peer_sse(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     let mut got_any = false;
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(15));
+    poll_interval.tick().await; // skip immediate tick
 
-    while let Some(chunk) = stream.next().await {
-        let Ok(bytes) = chunk else {
-            break;
-        };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(idx) = buf.find("\n\n") {
-            let frame = buf[..idx].to_string();
-            buf = buf[idx + 2..].to_string();
-            for line in frame.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    if let Ok(mut snap) = serde_json::from_str::<HostSnapshot>(data.trim()) {
+    loop {
+        tokio::select! {
+            chunk_opt = tokio::time::timeout(Duration::from_secs(35), stream.next()) => {
+                let Ok(Some(chunk)) = chunk_opt else {
+                    break;
+                };
+                let Ok(bytes) = chunk else {
+                    break;
+                };
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(idx) = buf.find("\n\n") {
+                    let frame = buf[..idx].to_string();
+                    buf = buf[idx + 2..].to_string();
+                    for line in frame.lines() {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            if let Ok(mut snap) = serde_json::from_str::<HostSnapshot>(data.trim()) {
+                                snap.online = true;
+                                snap.transport = Some(transport.to_string());
+                                if snap.label.is_none() {
+                                    snap.label = pcfg.label.clone();
+                                }
+                                if snap.tags.is_empty() {
+                                    snap.tags = pcfg.tags.clone();
+                                }
+                                state.update_peer_snapshot(name, snap).await;
+                                got_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = poll_interval.tick() => {
+                // Periodic snapshot refresh so peer state never goes stale across sleep/wake or quiet idle windows
+                let snap_url = format!("{base_url}/v1/snapshot");
+                if let Ok(r) = client.get(&snap_url).bearer_auth(&state.token).send().await {
+                    if let Ok(mut snap) = r.json::<HostSnapshot>().await {
                         snap.online = true;
                         snap.transport = Some(transport.to_string());
                         if snap.label.is_none() {
@@ -114,6 +141,8 @@ async fn stream_peer_sse(
                         state.update_peer_snapshot(name, snap).await;
                         got_any = true;
                     }
+                } else {
+                    break;
                 }
             }
         }

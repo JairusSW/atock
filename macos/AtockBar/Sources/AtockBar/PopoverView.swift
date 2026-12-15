@@ -24,9 +24,29 @@ struct PopoverView: View {
         }
         .frame(width: 330)
         .background(.regularMaterial)
+        .overlay {
+            if let menu = store.contextMenu {
+                ZStack {
+                    Color.black.opacity(0.14)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.10)) {
+                                store.contextMenu = nil
+                                store.hoveredMenuItem = nil
+                            }
+                        }
+                    minimalContextMenuCard(menu)
+                }
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture {
-            if store.expandedTaskId != nil {
+            if store.contextMenu != nil {
+                withAnimation(.easeInOut(duration: 0.10)) {
+                    store.contextMenu = nil
+                    store.hoveredMenuItem = nil
+                }
+            } else if store.expandedTaskId != nil {
                 withAnimation(.easeInOut(duration: 0.12)) {
                     store.expandedTaskId = nil
                 }
@@ -44,18 +64,43 @@ struct PopoverView: View {
                 }
             }
             Spacer()
-            if let host = store.activeHostSnapshot, host.host == store.cluster?.localHost {
-                Button {
-                    store.togglePauseLocal()
-                } label: {
-                    Image(systemName: host.pause.paused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(host.pause.paused ? .yellow : .secondary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+            if let host = store.activeHostSnapshot, host.online {
+                if host.pause.paused {
+                    Button {
+                        store.setPaused(host: host, paused: false)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.yellow)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 2) {
+                        Button {
+                            store.setPaused(host: host, paused: true, drain: true)
+                        } label: {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.setPaused(host: host, paused: true, drain: false)
+                        } label: {
+                            Image(systemName: "pause.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(host.pause.paused ? "Resume queue" : "Pause queue")
             }
         }
         .padding(.horizontal, 10)
@@ -100,7 +145,6 @@ struct PopoverView: View {
     // MARK: - Song Queue Body (Now Playing + Up Next)
 
     private func queueBody(_ host: HostSnapshot) -> some View {
-        let isLocal = (host.host == store.cluster?.localHost)
         let queueItems = store.draggingId != nil ? store.localQueueOrder : host.queued
 
         let content = VStack(alignment: .leading, spacing: 14) {
@@ -108,10 +152,10 @@ struct PopoverView: View {
                 idleQueueView(host)
             } else {
                 if !host.running.isEmpty {
-                    nowPlayingSection(host, isLocal: isLocal)
+                    nowPlayingSection(host)
                 }
                 if !queueItems.isEmpty {
-                    upNextSection(host, items: queueItems, isLocal: isLocal)
+                    upNextSection(host, items: queueItems)
                 }
             }
         }
@@ -142,7 +186,7 @@ struct PopoverView: View {
 
     // MARK: - Running
 
-    private func nowPlayingSection(_ host: HostSnapshot, isLocal: Bool) -> some View {
+    private func nowPlayingSection(_ host: HostSnapshot) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(host.running.count > 1 ? "RUNNING (\(host.running.count))" : "RUNNING")
                 .font(.system(size: 9.5, weight: .semibold))
@@ -193,13 +237,14 @@ struct PopoverView: View {
                                 Text("stalled")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.red)
-                            } else if isLocal && store.hoveredTaskId == task.id {
+                            }
+                            if store.hoveredTaskId == task.id || store.expandedTaskId == task.id {
                                 Button {
-                                    store.cancelTask(taskId: task.id, force: true)
+                                    store.cancelTask(host: host.host, taskId: task.id, force: true)
                                 } label: {
-                                    Image(systemName: "stop.fill")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(.secondary)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.red.opacity(0.85))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -208,7 +253,7 @@ struct PopoverView: View {
                     }
 
                     if store.expandedTaskId == task.id {
-                        taskDetailBox(task)
+                        taskDetailBox(task, host: host.host, isRunning: true)
                     }
 
                     // Minimal track scrubber bar
@@ -235,102 +280,168 @@ struct PopoverView: View {
                 .onHover { inside in
                     store.hoveredTaskId = inside ? task.id : (store.hoveredTaskId == task.id ? nil : store.hoveredTaskId)
                 }
+                .overlay(RightClickCatcher {
+                    withAnimation(.easeInOut(duration: 0.10)) {
+                        store.contextMenu = ContextMenuTarget(host: host, task: task, isRunning: true)
+                    }
+                })
             }
         }
     }
 
     // MARK: - Up Next (Draggable Song Queue)
 
-    private func upNextSection(_ host: HostSnapshot, items: [AtockTask], isLocal: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func upNextSection(_ host: HostSnapshot, items: [AtockTask]) -> some View {
+        let waves = groupIntoWaves(items: items, estimates: host.queuedEstimates)
+
+        return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text("UP NEXT")
                     .font(.system(size: 9.5, weight: .semibold))
                     .tracking(0.6)
                     .foregroundStyle(.secondary)
                 Spacer()
-                if isLocal && items.count > 1 {
-                    Text("drag to reorder")
+                if items.count > 1 {
+                    Text("drag to reorder · side to split")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.tertiary)
                 }
             }
             .padding(.bottom, 2)
 
-            ForEach(items) { task in
-                let est = host.queuedEstimates[String(task.id)]
-                let row = queueRow(task: task, est: est, isLocal: isLocal)
-
-                if isLocal && scrollable {
-                    row
-                        .opacity(store.draggingId == task.id ? 0.35 : 1.0)
-                        .onDrag {
-                            store.localQueueOrder = host.queued
-                            store.draggingId = task.id
-                            return NSItemProvider(object: String(task.id) as NSString)
-                        }
-                        .onDrop(
-                            of: [UTType.text],
-                            delegate: QueueDropDelegate(
-                                target: task,
-                                store: store
-                            )
-                        )
+            ForEach(waves) { wave in
+                if wave.tasks.count == 1, let task = wave.tasks.first {
+                    draggableQueueItem(host: host, task: task, compact: false)
                 } else {
-                    row
+                    // Parallel wave: tasks scheduled to start together render side-by-side
+                    HStack(alignment: .top, spacing: 5) {
+                        ForEach(wave.tasks) { task in
+                            draggableQueueItem(host: host, task: task, compact: true)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
                 }
             }
         }
-        .modifier(ConditionalQueueDropModifier(enabled: scrollable, store: store))
+        .modifier(ConditionalQueueDropModifier(enabled: scrollable, host: host.host, store: store))
     }
 
-    private func queueRow(task: AtockTask, est: QueuedEstimate?, isLocal: Bool) -> some View {
+    @ViewBuilder
+    private func draggableQueueItem(host: HostSnapshot, task: AtockTask, compact: Bool) -> some View {
+        let est = host.queuedEstimates[String(task.id)]
+        let row = queueRow(host: host.host, task: task, est: est, compact: compact)
+            .overlay(alignment: .trailing) {
+                if store.dropSplitTargetId == task.id {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.split.2x1")
+                            .font(.system(size: 9.5))
+                        Text("parallel")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .frame(maxHeight: .infinity)
+                    .background(Color.accentColor.opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
+
+        if scrollable {
+            row
+                .opacity(store.draggingId == task.id ? 0.35 : 1.0)
+                .onDrag {
+                    store.localQueueOrder = host.queued
+                    store.draggingId = task.id
+                    store.dropSplitTargetId = nil
+                    return NSItemProvider(object: String(task.id) as NSString)
+                }
+                .onDrop(
+                    of: [UTType.text],
+                    delegate: QueueDropDelegate(
+                        host: host.host,
+                        target: task,
+                        store: store
+                    )
+                )
+        } else {
+            row
+        }
+    }
+
+    /// Automatically pairs queued tasks whose simulated start times match into side-by-side parallel waves.
+    private func groupIntoWaves(items: [AtockTask], estimates: [String: QueuedEstimate]) -> [QueueWave] {
+        var waves: [QueueWave] = []
+        for task in items {
+            let wait = estimates[String(task.id)]?.waitSecs ?? 0
+            if let last = waves.last,
+               last.tasks.count < 2,
+               abs(Int64(last.waitSecs) - Int64(wait)) <= 2 {
+                var merged = last.tasks
+                merged.append(task)
+                waves[waves.count - 1] = QueueWave(waitSecs: last.waitSecs, tasks: merged)
+            } else {
+                waves.append(QueueWave(waitSecs: wait, tasks: [task]))
+            }
+        }
+        return waves
+    }
+
+    private func queueRow(host: String, task: AtockTask, est: QueuedEstimate?, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
+            HStack(spacing: compact ? 6 : 8) {
                 AgentIconView(agent: task.agent)
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(task.displayTitle)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
                         .lineLimit(1)
-                    HStack(spacing: 5) {
-                        Text(task.agentDisplayName)
-                            .font(.system(size: 10))
-                        Text("·")
-                            .foregroundStyle(.quaternary)
+                    HStack(spacing: 4) {
+                        if !compact {
+                            Text(task.agentDisplayName)
+                                .font(.system(size: 10))
+                            Text("·")
+                                .foregroundStyle(.quaternary)
+                        }
                         Text(task.category)
-                            .font(.system(size: 10, design: .monospaced))
-                        Text("·")
-                            .foregroundStyle(.quaternary)
-                        Text(task.shortCwd)
-                            .font(.system(size: 10))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                            .font(.system(size: 9.5, design: .monospaced))
+                        if !compact {
+                            Text("·")
+                                .foregroundStyle(.quaternary)
+                            Text(task.shortCwd)
+                                .font(.system(size: 10))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                     .foregroundStyle(.secondary)
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
-                if isLocal && store.hoveredTaskId == task.id {
+                if store.hoveredTaskId == task.id {
                     Button {
-                        store.cancelTask(taskId: task.id, force: false)
+                        store.cancelTask(host: host, taskId: task.id, force: false)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .frame(width: 18, height: 18)
+                            .frame(width: 16, height: 16)
                     }
                     .buttonStyle(.plain)
                 } else if let e = est {
                     Text(e.waitSecs == 0 ? "next" : formatCompactEta(e.waitSecs))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: compact ? 10 : 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
             }
 
             if store.expandedTaskId == task.id {
-                taskDetailBox(task)
+                taskDetailBox(task, host: host, isRunning: false)
             }
         }
         .padding(.horizontal, 7)
@@ -350,10 +461,17 @@ struct PopoverView: View {
         .onHover { inside in
             store.hoveredTaskId = inside ? task.id : (store.hoveredTaskId == task.id ? nil : store.hoveredTaskId)
         }
+        .overlay(RightClickCatcher {
+            if let h = store.activeHostSnapshot {
+                withAnimation(.easeInOut(duration: 0.10)) {
+                    store.contextMenu = ContextMenuTarget(host: h, task: task, isRunning: false)
+                }
+            }
+        })
     }
 
-    private func taskDetailBox(_ task: AtockTask) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func taskDetailBox(_ task: AtockTask, host: String, isRunning: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             if let desc = task.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                 Text(desc)
                     .font(.system(size: 11))
@@ -366,14 +484,174 @@ struct PopoverView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("\(task.agentDisplayName) · \(task.shortCwd)")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text("\(task.agentDisplayName) · \(task.shortCwd)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button {
+                    LogWindowManager.shared.open(store: store, host: host, task: task)
+                } label: {
+                    Text("Output")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    store.cancelTask(host: host, taskId: task.id, force: isRunning)
+                    store.expandedTaskId = nil
+                } label: {
+                    Text(isRunning ? "Force Kill" : "Cancel")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.red.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(.top, 2)
         .padding(.leading, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func minimalContextMenuCard(_ menu: ContextMenuTarget) -> some View {
+        let host = menu.host
+        let task = menu.task
+        let isRunning = menu.isRunning
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                AgentIconView(agent: task.agent)
+                Text("#\(task.id) \(task.displayTitle)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+
+            Divider().opacity(0.4)
+
+            contextActionRow(id: "output", label: "View Output", icon: "terminal") {
+                LogWindowManager.shared.open(store: store, host: host.host, task: task)
+            }
+            contextActionRow(id: "copy-cmd", label: "Copy Command", icon: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(task.fullCommand, forType: .string)
+            }
+            contextActionRow(id: "copy-cwd", label: "Copy Directory", icon: "folder") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(task.cwd, forType: .string)
+            }
+
+            Divider().opacity(0.4).padding(.vertical, 2)
+
+            if !isRunning {
+                contextActionRow(id: "top", label: "Move to Top", icon: "arrow.up.to.line") {
+                    var ids = host.queued.map(\.id).filter { $0 != task.id }
+                    ids.insert(task.id, at: 0)
+                    store.reorderQueue(host: host.host, taskIds: ids)
+                }
+
+                HStack(spacing: 4) {
+                    Text("Priority")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    ForEach([("bg", 10), ("low", 30), ("norm", 50), ("high", 70), ("urg", 90)], id: \.0) { label, val in
+                        Button {
+                            store.editTask(host: host.host, taskId: task.id, fields: ["priority": val])
+                            store.contextMenu = nil
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2)
+                                .background(task.priority == val ? Color.primary.opacity(0.16) : Color.primary.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+
+            contextActionRow(id: "parallel", label: "Allow Parallel", icon: "square.split.2x1") {
+                store.editTask(host: host.host, taskId: task.id, fields: ["exclusive": false])
+            }
+            contextActionRow(id: "exclusive", label: "Force Exclusive", icon: "lock") {
+                store.editTask(host: host.host, taskId: task.id, fields: ["exclusive": true])
+            }
+            if isRunning {
+                contextActionRow(id: "no-stall", label: "Disable Stall Check", icon: "bell.slash") {
+                    store.editTask(host: host.host, taskId: task.id, fields: ["stall_timeout_secs": 0])
+                }
+            }
+
+            Divider().opacity(0.4).padding(.vertical, 2)
+
+            contextActionRow(
+                id: "kill",
+                label: isRunning ? "Force Kill" : "Cancel Task",
+                icon: isRunning ? "xmark.circle" : "trash",
+                destructive: true
+            ) {
+                store.cancelTask(host: host.host, taskId: task.id, force: isRunning)
+                store.expandedTaskId = nil
+            }
+        }
+        .padding(6)
+        .frame(width: 225)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+    }
+
+    private func contextActionRow(
+        id: String,
+        label: String,
+        icon: String,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let hovered = store.hoveredMenuItem == id
+        return Button {
+            action()
+            store.contextMenu = nil
+            store.hoveredMenuItem = nil
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5))
+                    .frame(width: 14)
+                Text(label)
+                    .font(.system(size: 11.5, weight: destructive ? .medium : .regular))
+                Spacer()
+            }
+            .foregroundStyle(destructive ? Color.red : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(hovered ? (destructive ? Color.red.opacity(0.12) : Color.primary.opacity(0.08)) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            store.hoveredMenuItem = inside ? id : (store.hoveredMenuItem == id ? nil : store.hoveredMenuItem)
+        }
     }
 
     // MARK: - Minimal Footer
@@ -425,9 +703,16 @@ struct PopoverView: View {
     }
 }
 
-// MARK: - Smooth Drag-to-Reorder Delegate
+struct QueueWave: Identifiable {
+    var id: String { tasks.map { String($0.id) }.joined(separator: "-") }
+    let waitSecs: UInt64
+    let tasks: [AtockTask]
+}
+
+// MARK: - Smooth Drag-to-Reorder & Side-Split Delegate
 
 struct QueueDropDelegate: DropDelegate {
+    let host: String
     let target: AtockTask
     let store: DaemonStore
 
@@ -436,9 +721,15 @@ struct QueueDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        guard let dragId = store.draggingId,
-              dragId != target.id,
-              let fromIndex = store.localQueueOrder.firstIndex(where: { $0.id == dragId }),
+        guard let dragId = store.draggingId, dragId != target.id else { return }
+        if info.location.x > 185 {
+            withAnimation(.easeInOut(duration: 0.10)) {
+                store.dropSplitTargetId = target.id
+            }
+            return
+        }
+        store.dropSplitTargetId = nil
+        guard let fromIndex = store.localQueueOrder.firstIndex(where: { $0.id == dragId }),
               let toIndex = store.localQueueOrder.firstIndex(where: { $0.id == target.id })
         else {
             return
@@ -447,30 +738,70 @@ struct QueueDropDelegate: DropDelegate {
             let moved = store.localQueueOrder.remove(at: fromIndex)
             store.localQueueOrder.insert(moved, at: toIndex)
         }
-        // Commit immediately on swap so even if the user releases slightly outside the row,
-        // the new order is persisted right away!
-        store.reorderQueue(taskIds: store.localQueueOrder.map(\.id))
+        store.reorderQueue(host: host, taskIds: store.localQueueOrder.map(\.id))
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
+        guard let dragId = store.draggingId, dragId != target.id else {
+            return DropProposal(operation: .move)
+        }
+        let inSideZone = info.location.x > 185
+        if inSideZone && store.dropSplitTargetId != target.id {
+            withAnimation(.easeInOut(duration: 0.10)) {
+                store.dropSplitTargetId = target.id
+            }
+        } else if !inSideZone && store.dropSplitTargetId == target.id {
+            withAnimation(.easeInOut(duration: 0.10)) {
+                store.dropSplitTargetId = nil
+            }
+        }
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if store.dropSplitTargetId == target.id {
+            store.dropSplitTargetId = nil
+        }
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        guard let dragId = store.draggingId else { return false }
+        let splitWithTarget = (store.dropSplitTargetId == target.id && dragId != target.id)
+        store.dropSplitTargetId = nil
+
+        if splitWithTarget {
+            // Side-split drop: mark both tasks parallel and place them adjacent in the queue!
+            if let fromIdx = store.localQueueOrder.firstIndex(where: { $0.id == dragId }) {
+                let moved = store.localQueueOrder.remove(at: fromIdx)
+                if let targetIdx = store.localQueueOrder.firstIndex(where: { $0.id == target.id }) {
+                    store.localQueueOrder.insert(moved, at: targetIdx + 1)
+                } else {
+                    store.localQueueOrder.append(moved)
+                }
+            }
+            let finalOrder = store.localQueueOrder
+            store.draggingId = nil
+            store.editTask(host: host, taskId: dragId, fields: ["exclusive": false])
+            store.editTask(host: host, taskId: target.id, fields: ["exclusive": false])
+            store.reorderQueue(host: host, taskIds: finalOrder.map(\.id))
+            return true
+        }
+
         let finalOrder = store.localQueueOrder
         store.draggingId = nil
-        store.reorderQueue(taskIds: finalOrder.map(\.id))
+        store.reorderQueue(host: host, taskIds: finalOrder.map(\.id))
         return true
     }
 }
 
 struct ConditionalQueueDropModifier: ViewModifier {
     let enabled: Bool
+    let host: String
     let store: DaemonStore
 
     func body(content: Content) -> some View {
         if enabled {
-            content.onDrop(of: [UTType.text], delegate: QueueContainerDropDelegate(store: store))
+            content.onDrop(of: [UTType.text], delegate: QueueContainerDropDelegate(host: host, store: store))
         } else {
             content
         }
@@ -478,6 +809,7 @@ struct ConditionalQueueDropModifier: ViewModifier {
 }
 
 struct QueueContainerDropDelegate: DropDelegate {
+    let host: String
     let store: DaemonStore
 
     func validateDrop(info: DropInfo) -> Bool {
@@ -491,8 +823,40 @@ struct QueueContainerDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         let finalOrder = store.localQueueOrder
         store.draggingId = nil
-        store.reorderQueue(taskIds: finalOrder.map(\.id))
+        store.reorderQueue(host: host, taskIds: finalOrder.map(\.id))
         return true
+    }
+}
+
+// MARK: - Right-Click Event Catcher (passes left-clicks & drags straight through)
+
+struct RightClickCatcher: NSViewRepresentable {
+    let onRightClick: () -> Void
+
+    func makeNSView(context: Context) -> RightClickNSView {
+        let v = RightClickNSView()
+        v.onRightClick = onRightClick
+        return v
+    }
+
+    func updateNSView(_ nsView: RightClickNSView, context: Context) {
+        nsView.onRightClick = onRightClick
+    }
+}
+
+final class RightClickNSView: NSView {
+    var onRightClick: (() -> Void)?
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        if event.type == .rightMouseDown || event.type == .rightMouseUp {
+            return super.hitTest(point)
+        }
+        return nil
     }
 }
 

@@ -7,7 +7,8 @@ use atock_core::model::{
     ClusterSnapshot, EtaSource, ExecutionMode, HostSnapshot, HostVitals, PauseState, Priority,
     StallInfo, Task, TaskSpec, TaskState,
 };
-use atock_core::protocol::{DaemonExecMsg, EditTaskRequest};
+use atock_core::protocol::{DaemonExecMsg, EditTaskRequest, TaskAlert};
+use atock_core::format_duration;
 use atock_core::scheduler::{SchedulerContext, decide_dispatch, simulate};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,7 @@ struct Inner {
     queued: Vec<Task>,
     recent: Vec<Task>,
     terminal_states: HashMap<u64, TaskState>,
+    terminal_reasons: HashMap<u64, String>,
     last_project_by_cat: HashMap<String, String>,
     last_task_ended_at: Option<DateTime<Utc>>,
     pause: PauseState,
@@ -51,6 +53,7 @@ pub struct DaemonState {
     inner: Mutex<Inner>,
     pub local_tx: broadcast::Sender<HostSnapshot>,
     pub cluster_tx: broadcast::Sender<ClusterSnapshot>,
+    pub alert_tx: broadcast::Sender<TaskAlert>,
     pub wake_notify: Notify,
 }
 
@@ -69,6 +72,10 @@ impl DaemonState {
             .load_recent_terminal_states(500)?
             .into_iter()
             .collect();
+        let mut terminal_reasons: HashMap<u64, String> = recent
+            .iter()
+            .filter_map(|t| format_terminal_reason(t).map(|r| (t.id, r)))
+            .collect();
 
         let mut running = Vec::new();
         let mut queued = Vec::new();
@@ -84,6 +91,9 @@ impl DaemonState {
                 task.status_note = Some("recovered after unexpected shutdown/reboot".to_string());
                 let _ = db.upsert_task(&task);
                 terminal_states.insert(task.id, TaskState::Interrupted);
+                if let Some(r) = format_terminal_reason(&task) {
+                    terminal_reasons.insert(task.id, r);
+                }
                 recent.insert(0, task);
                 recovered_on_boot += 1;
                 continue;
@@ -149,6 +159,7 @@ impl DaemonState {
 
         let (local_tx, _) = broadcast::channel(64);
         let (cluster_tx, _) = broadcast::channel(64);
+        let (alert_tx, _) = broadcast::channel(128);
         let vitals = sys::sample_host_vitals(false);
 
         let state = Arc::new(Self {
@@ -162,6 +173,7 @@ impl DaemonState {
                 queued,
                 recent,
                 terminal_states,
+                terminal_reasons,
                 last_project_by_cat: HashMap::new(),
                 last_task_ended_at,
                 pause,
@@ -173,6 +185,7 @@ impl DaemonState {
             }),
             local_tx,
             cluster_tx,
+            alert_tx,
             wake_notify: Notify::new(),
         });
 
@@ -186,7 +199,9 @@ impl DaemonState {
     ) -> Result<(u64, String)> {
         let (task_id, token, pos, wait_secs, blocked_by, cooldown_secs) = {
             let mut inner = self.inner.lock().await;
-            let task = self.build_task(&mut inner, spec);
+            let mut task = self.build_task(&mut inner, spec);
+            let log_path = self.config.host.log_dir.join(format!("task-{}.log", task.id));
+            task.log_path = Some(log_path.to_string_lossy().to_string());
             let task_id = task.id;
             let token = task.token.clone();
             let cooldown_secs = task.cooldown_secs;
@@ -291,6 +306,10 @@ impl DaemonState {
             eta_source,
             cooldown_secs,
             stall_timeout_secs,
+            max_duration_secs: spec.max_duration_secs,
+            kill_after_secs: spec.kill_after_secs,
+            over_max_warned_at: None,
+            over_max_killed: false,
             agent: spec.agent,
             enqueued_at: Utc::now(),
             started_at: None,
@@ -362,6 +381,9 @@ impl DaemonState {
             }
             let _ = self.db.upsert_task(&t);
             inner.terminal_states.insert(t.id, t.state);
+            if let Some(r) = format_terminal_reason(&t) {
+                inner.terminal_reasons.insert(t.id, r);
+            }
             inner.last_task_ended_at = Some(now);
             let _ = self.db.set_last_ended(now);
             inner.recent.insert(0, t);
@@ -384,6 +406,9 @@ impl DaemonState {
                 t.status_note = Some("client disconnected while queued".to_string());
                 let _ = self.db.upsert_task(&t);
                 inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                if let Some(r) = format_terminal_reason(&t) {
+                    inner.terminal_reasons.insert(t.id, r);
+                }
                 inner.recent.insert(0, t);
                 inner.recent.truncate(30);
                 need_schedule = true;
@@ -405,6 +430,9 @@ impl DaemonState {
                     t.status_note = Some("client exited unexpectedly".to_string());
                     let _ = self.db.upsert_task(&t);
                     inner.terminal_states.insert(t.id, TaskState::Interrupted);
+                    if let Some(r) = format_terminal_reason(&t) {
+                        inner.terminal_reasons.insert(t.id, r);
+                    }
                     inner.last_task_ended_at = Some(now);
                     let _ = self.db.set_last_ended(now);
                     inner.recent.insert(0, t);
@@ -429,11 +457,13 @@ impl DaemonState {
     pub async fn edit_task(self: &Arc<Self>, task_id: u64, req: EditTaskRequest) -> Result<Task> {
         let updated = {
             let mut inner = self.inner.lock().await;
-            let task_opt = inner
-                .queued
+            let Inner {
+                queued, running, ..
+            } = &mut *inner;
+            let task_opt = queued
                 .iter_mut()
                 .find(|t| t.id == task_id)
-                .or_else(|| inner.running.iter_mut().find(|t| t.id == task_id));
+                .or_else(|| running.iter_mut().find(|t| t.id == task_id));
 
             let Some(t) = task_opt else {
                 bail!("task #{task_id} is not active (running or queued)");
@@ -466,6 +496,14 @@ impl DaemonState {
                 if stall == 0 {
                     t.stall = None;
                 }
+            }
+            if let Some(max_d) = req.max_duration_secs {
+                t.max_duration_secs = if max_d == 0 { None } else { Some(max_d) };
+                t.over_max_warned_at = None;
+                t.over_max_killed = false;
+            }
+            if let Some(ka) = req.kill_after_secs {
+                t.kill_after_secs = Some(ka);
             }
             if let Some(ex) = req.exclusive {
                 t.exclusive_override = Some(ex);
@@ -560,6 +598,9 @@ impl DaemonState {
                 t.status_note = Some(note.clone());
                 self.db.upsert_task(&t)?;
                 inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                if let Some(r) = format_terminal_reason(&t) {
+                    inner.terminal_reasons.insert(t.id, r);
+                }
                 if let Some(ch) = inner.client_channels.remove(&task_id) {
                     let _ = ch.send(DaemonExecMsg::Cancelled {
                         task_id,
@@ -593,6 +634,9 @@ impl DaemonState {
                     t.status_note = Some(format!("force-cancelled ({note})"));
                     let _ = self.db.upsert_task(&t);
                     inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                    if let Some(r) = format_terminal_reason(&t) {
+                        inner.terminal_reasons.insert(t.id, r);
+                    }
                     inner.client_channels.remove(&task_id);
                     inner.stall_trackers.remove(&task_id);
                     inner.last_task_ended_at = Some(now);
@@ -631,17 +675,31 @@ impl DaemonState {
         Ok(cancelled)
     }
 
-    pub async fn set_paused(self: &Arc<Self>, paused: bool, reason: Option<String>) -> Result<PauseState> {
-        let st = PauseState {
-            paused,
-            reason: if paused { reason } else { None },
-            since: if paused { Some(Utc::now()) } else { None },
-        };
-        {
+    pub async fn set_paused(
+        self: &Arc<Self>,
+        paused: bool,
+        drain: bool,
+        reason: Option<String>,
+    ) -> Result<PauseState> {
+        let st = {
             let mut inner = self.inner.lock().await;
+            let drain_cutoff_id = if paused && drain {
+                // Allow all tasks already in the queue (`id < next_id`) to finish,
+                // while holding any newly submitted tasks (`id >= next_id`).
+                Some(inner.next_id.saturating_sub(1))
+            } else {
+                None
+            };
+            let st = PauseState {
+                paused,
+                drain_cutoff_id,
+                reason: if paused { reason } else { None },
+                since: if paused { Some(Utc::now()) } else { None },
+            };
             inner.pause = st.clone();
             self.db.set_pause(&st)?;
-        }
+            st
+        };
         self.schedule_and_broadcast().await;
         Ok(st)
     }
@@ -697,9 +755,11 @@ impl DaemonState {
             config: &self.config,
             now,
             paused: inner.pause.paused,
+            drain_cutoff_id: inner.pause.drain_cutoff_id,
             last_task_ended_at: inner.last_task_ended_at,
             last_project_by_cat: &inner.last_project_by_cat,
             terminal_states: &inner.terminal_states,
+            terminal_reasons: &inner.terminal_reasons,
         };
         let sim = simulate(&inner.running, &inner.queued, &ctx);
 
@@ -758,9 +818,11 @@ impl DaemonState {
                 config: &self.config,
                 now,
                 paused: inner.pause.paused,
+                drain_cutoff_id: inner.pause.drain_cutoff_id,
                 last_task_ended_at: inner.last_task_ended_at,
                 last_project_by_cat: &inner.last_project_by_cat,
                 terminal_states: &inner.terminal_states,
+                terminal_reasons: &inner.terminal_reasons,
             };
             let decision = decide_dispatch(&inner.running, &inner.queued, &ctx);
             wake_in = decision.next_wake_in_secs;
@@ -774,6 +836,9 @@ impl DaemonState {
                     t.status_note = Some(reason.clone());
                     let _ = self.db.upsert_task(&t);
                     inner.terminal_states.insert(t.id, TaskState::Cancelled);
+                    if let Some(r) = format_terminal_reason(&t) {
+                        inner.terminal_reasons.insert(t.id, r);
+                    }
                     if let Some(ch) = inner.client_channels.remove(&tid) {
                         let _ = ch.send(DaemonExecMsg::Cancelled {
                             task_id: tid,
@@ -810,6 +875,7 @@ impl DaemonState {
                             let _ = ch.send(DaemonExecMsg::Grant {
                                 task_id: t.id,
                                 token: t.token.clone(),
+                                log_path: t.log_path.clone(),
                             });
                         }
                     } else {
@@ -872,7 +938,9 @@ impl DaemonState {
 
     /// Periodic maintenance tick: orphan reaping, stall detection, lightweight host vitals.
     pub async fn maintenance_tick(self: &Arc<Self>) {
-        let mut finished_orphans: Vec<u64> = Vec::new();
+        let mut finished_orphans: Vec<(u64, String)> = Vec::new();
+        let mut alerts_to_emit: Vec<TaskAlert> = Vec::new();
+        let mut kills_to_escalate: Vec<(Option<u32>, Option<u32>, Option<u64>)> = Vec::new();
         let mut changed = false;
 
         {
@@ -892,13 +960,17 @@ impl DaemonState {
                 ..
             } = &mut *inner;
 
-            // Inspect each running task for orphan completion & stalls
+            // Inspect each running task for orphan/ghost completion, stalls, and --max enforcement
             for task in running.iter_mut() {
-                let has_client = client_channels.contains_key(&task.id);
+                let has_live_client = client_channels
+                    .get(&task.id)
+                    .is_some_and(|tx| !tx.is_closed());
                 let is_bg = task.mode == ExecutionMode::DaemonBg;
+                let started = task.started_at.unwrap_or(now);
+                let elapsed = (now - started).num_seconds().max(0) as u64;
 
-                // 1. Check if orphaned process group finished
-                if !has_client && !is_bg {
+                // 1. Reap ghost/orphaned ClientExec tasks (dead client + no live child, or never reported Started)
+                if !is_bg && (!has_live_client || (task.child_pid.is_none() && elapsed >= 15)) {
                     let alive = task
                         .child_pgid
                         .map(sys::pgid_is_alive)
@@ -908,15 +980,111 @@ impl DaemonState {
                             .map(|p| sys::pid_is_alive(p, task.child_start_time))
                             .unwrap_or(false);
                     if !alive {
-                        finished_orphans.push(task.id);
+                        finished_orphans.push((
+                            task.id,
+                            if task.child_pid.is_none() {
+                                "client disconnected before starting child".to_string()
+                            } else {
+                                "orphaned child exited".to_string()
+                            },
+                        ));
                         continue;
                     }
                 }
 
-                // 2. Skip CPU/RSS process polling while quiet_telemetry benchmark runs
-                //    (unless stall detection is enabled and task has run > 30s without heartbeat/progress)
-                let started = task.started_at.unwrap_or(now);
-                let elapsed = (now - started).num_seconds().max(0) as u64;
+                // 2. Enforce `--max <dur>` warning and `--kill-after <dur>` auto-kill
+                if let Some(max_secs) = task.max_duration_secs {
+                    if max_secs > 0 && elapsed >= max_secs {
+                        // Default grace window after max: max(60s, max/2) unless explicit --kill-after
+                        let grace = task
+                            .kill_after_secs
+                            .unwrap_or_else(|| (max_secs / 2).max(60));
+
+                        if task.over_max_warned_at.is_none() {
+                            task.over_max_warned_at = Some(now);
+                            let msg = if grace == u64::MAX {
+                                format!(
+                                    "task #{} exceeded max duration ({})",
+                                    task.id,
+                                    format_duration(max_secs)
+                                )
+                            } else {
+                                format!(
+                                    "task #{} exceeded max duration ({}); auto-kill in {}",
+                                    task.id,
+                                    format_duration(max_secs),
+                                    format_duration(grace)
+                                )
+                            };
+                            task.status_note = Some(msg.clone());
+                            let _ = self.db.upsert_task(task);
+                            if let Some(tx) = client_channels.get(&task.id) {
+                                let _ = tx.send(DaemonExecMsg::Warning {
+                                    task_id: task.id,
+                                    code: "max_exceeded".to_string(),
+                                    message: msg.clone(),
+                                });
+                            }
+                            alerts_to_emit.push(TaskAlert {
+                                kind: "max_exceeded".to_string(),
+                                host: self.config.host.name.clone(),
+                                task_id: task.id,
+                                category: task.category.clone(),
+                                agent: task.agent.clone(),
+                                cwd: task.cwd.clone(),
+                                description: task.display_name(),
+                                elapsed_secs: elapsed,
+                                message: msg,
+                                timestamp: now,
+                            });
+                            changed = true;
+                        }
+
+                        if grace != u64::MAX
+                            && !task.over_max_killed
+                            && elapsed >= max_secs.saturating_add(grace)
+                        {
+                            task.over_max_killed = true;
+                            let msg = format!(
+                                "task #{} auto-killed after exceeding max {} + grace {}",
+                                task.id,
+                                format_duration(max_secs),
+                                format_duration(grace)
+                            );
+                            task.status_note = Some(msg.clone());
+                            let _ = self.db.upsert_task(task);
+                            if let Some(tx) = client_channels.get(&task.id) {
+                                let _ = tx.send(DaemonExecMsg::Warning {
+                                    task_id: task.id,
+                                    code: "max_killed".to_string(),
+                                    message: msg.clone(),
+                                });
+                            }
+                            alerts_to_emit.push(TaskAlert {
+                                kind: "max_killed".to_string(),
+                                host: self.config.host.name.clone(),
+                                task_id: task.id,
+                                category: task.category.clone(),
+                                agent: task.agent.clone(),
+                                cwd: task.cwd.clone(),
+                                description: task.display_name(),
+                                elapsed_secs: elapsed,
+                                message: msg,
+                                timestamp: now,
+                            });
+                            sys::signal_target(task.child_pid, task.child_pgid, libc::SIGCONT);
+                            sys::signal_target(task.child_pid, task.child_pgid, libc::SIGTERM);
+                            kills_to_escalate.push((
+                                task.child_pid,
+                                task.child_pgid,
+                                task.child_start_time,
+                            ));
+                            changed = true;
+                        }
+                    }
+                }
+
+                // 3. Stall detection (CPU/stopped for non-quiet; heartbeat for quiet benchmarks)
                 let stall_limit = task.stall_timeout_secs;
 
                 let Some(tracker) = stall_trackers.get_mut(&task.id) else {
@@ -956,9 +1124,30 @@ impl DaemonState {
                             } else {
                                 None
                             };
-                            if stalled && tracker.stalled_since.is_none() {
+                            let newly_stalled = stalled && tracker.stalled_since.is_none();
+                            if newly_stalled {
                                 tracker.stalled_since = Some(now);
                                 changed = true;
+                                let why = reason.clone().unwrap_or_else(|| "stalled".to_string());
+                                if let Some(tx) = client_channels.get(&task.id) {
+                                    let _ = tx.send(DaemonExecMsg::Warning {
+                                        task_id: task.id,
+                                        code: "stalled".to_string(),
+                                        message: format!("task #{} appears stalled ({why})", task.id),
+                                    });
+                                }
+                                alerts_to_emit.push(TaskAlert {
+                                    kind: "stalled".to_string(),
+                                    host: self.config.host.name.clone(),
+                                    task_id: task.id,
+                                    category: task.category.clone(),
+                                    agent: task.agent.clone(),
+                                    cwd: task.cwd.clone(),
+                                    description: task.display_name(),
+                                    elapsed_secs: elapsed,
+                                    message: why,
+                                    timestamp: now,
+                                });
                             }
                             let new_stall = if stalled {
                                 Some(StallInfo {
@@ -979,7 +1168,6 @@ impl DaemonState {
                         }
                     }
                 } else if stall_limit > 0 && elapsed >= stall_limit {
-                    // During quiet benchmarks, only check heartbeat liveness (zero external proc spawns)
                     let hb_age = (now - tracker.last_heartbeat_at).num_seconds().max(0) as u64;
                     if !is_bg && hb_age >= stall_limit.max(60) {
                         if tracker.stalled_since.is_none() {
@@ -997,9 +1185,26 @@ impl DaemonState {
             }
         }
 
-        for oid in finished_orphans {
-            self.mark_finished(oid, 137, Some("orphaned child exited".to_string()))
-                .await;
+        for alert in alerts_to_emit {
+            let _ = self.alert_tx.send(alert);
+        }
+
+        for (target_pid, target_pgid, expected_start) in kills_to_escalate {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let still_alive = target_pgid.map(sys::pgid_is_alive).unwrap_or(false)
+                    || target_pid
+                        .map(|p| sys::pid_is_alive(p, expected_start))
+                        .unwrap_or(false);
+                if still_alive {
+                    sys::signal_target(target_pid, target_pgid, libc::SIGCONT);
+                    sys::signal_target(target_pid, target_pgid, libc::SIGKILL);
+                }
+            });
+        }
+
+        for (oid, note) in finished_orphans {
+            self.mark_finished(oid, 137, Some(note)).await;
             changed = true;
         }
 
@@ -1083,6 +1288,25 @@ async fn spawn_bg_task(state: Arc<DaemonState>, task: Task) {
     }
 }
 
+fn format_terminal_reason(task: &Task) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(code) = task.exit_code {
+        if code != 0 {
+            parts.push(format!("exit {code}"));
+        }
+    }
+    if let Some(ref note) = task.status_note {
+        if !note.trim().is_empty() {
+            parts.push(note.clone());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" — "))
+    }
+}
+
 fn offline_peer_snapshot(name: &str, label: Option<String>, tags: Vec<String>) -> HostSnapshot {
     HostSnapshot {
         host: name.to_string(),
@@ -1094,6 +1318,7 @@ fn offline_peer_snapshot(name: &str, label: Option<String>, tags: Vec<String>) -
         boot_id: String::new(),
         pause: PauseState {
             paused: false,
+            drain_cutoff_id: None,
             reason: None,
             since: None,
         },
