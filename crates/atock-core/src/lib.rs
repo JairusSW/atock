@@ -2,6 +2,7 @@ pub mod config;
 pub mod model;
 pub mod protocol;
 pub mod scheduler;
+pub mod watchdog;
 
 use anyhow::{Result, bail};
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use atock_core::model::{PauseState, Task, TaskState};
+use atock_core::watchdog::{DurationStats, WatchdogState};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -194,6 +195,66 @@ impl Db {
         durations.sort_unstable();
         let idx = ((durations.len() - 1) * 3) / 4; // p75
         Some(durations[idx].max(1))
+    }
+
+    /// Compute historical duration statistics (mean, stddev, max, 2σ/3σ thresholds) from completed runs.
+    pub fn duration_stats(
+        &self,
+        category: &str,
+        signature: &str,
+        project_key: &str,
+    ) -> Option<DurationStats> {
+        let conn = self.conn.lock().unwrap();
+
+        let mut durations = query_durations(
+            &conn,
+            "SELECT duration_secs FROM tasks
+             WHERE state = 'completed' AND duration_secs IS NOT NULL AND duration_secs > 0
+               AND category = ?1 AND signature = ?2 AND (git_root = ?3 OR cwd = ?3)
+             ORDER BY id DESC LIMIT 50",
+            params![category, signature, project_key],
+        );
+
+        if durations.len() < 3 {
+            let broader = query_durations(
+                &conn,
+                "SELECT duration_secs FROM tasks
+                 WHERE state = 'completed' AND duration_secs IS NOT NULL AND duration_secs > 0
+                   AND category = ?1 AND signature = ?2
+                 ORDER BY id DESC LIMIT 50",
+                params![category, signature],
+            );
+            if broader.len() > durations.len() {
+                durations = broader;
+            }
+        }
+
+        DurationStats::from_samples(&durations)
+    }
+
+    pub fn get_watchdog_state(&self) -> WatchdogState {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'watchdog_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_watchdog_state(&self, state: &WatchdogState) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let val = serde_json::to_string(state)?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('watchdog_state', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        Ok(())
     }
 
     pub fn get_pause(&self) -> PauseState {

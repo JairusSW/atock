@@ -30,7 +30,33 @@ pub struct RunOptions {
     pub quiet: bool,
     pub watch_stdin_eof: bool,
     pub agent: Option<String>,
+    pub agent_session_id: Option<String>,
     pub command: Vec<String>,
+}
+
+/// Detect the calling agent's conversation/session ID if exposed in the environment.
+pub fn detect_agent_session_id(explicit: Option<String>) -> Option<String> {
+    if let Some(s) = explicit {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for var in [
+        "ATOCK_SESSION_ID",
+        "LC_ATOCK_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Detect which AI agent (if any) spawned this CLI call via env vars or ancestor process tree.
@@ -235,6 +261,7 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
         max_duration_secs: opts.max_duration_secs,
         kill_after_secs: opts.kill_after_secs,
         agent: detect_agent(opts.agent),
+        agent_session_id: detect_agent_session_id(opts.agent_session_id),
         env: None,
     };
 
@@ -558,10 +585,14 @@ pub async fn run_local_foreground(cfg: &Config, opts: RunOptions) -> Result<i32>
             res = reader.read_line(&mut daemon_line) => {
                 if let Ok(n) = res {
                     if n > 0 {
-                        if let Ok(DaemonExecMsg::Warning { message, .. }) =
-                            serde_json::from_str::<DaemonExecMsg>(daemon_line.trim())
-                        {
-                            eprintln!("{} {}", ui::err_yellow("atock warning:"), message);
+                        match serde_json::from_str::<DaemonExecMsg>(daemon_line.trim()) {
+                            Ok(DaemonExecMsg::Warning { message, .. }) => {
+                                eprintln!("{} {}", ui::err_yellow("atock warning:"), message);
+                            }
+                            Ok(DaemonExecMsg::Cancelled { reason, .. }) => {
+                                eprintln!("{} {}", ui::err_red("atock cancelled:"), reason);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -696,6 +727,10 @@ pub async fn run_remote_foreground(cfg: &Config, host: &str, opts: RunOptions) -
     if let Some(a) = detect_agent(opts.agent) {
         remote_args.push("--agent".to_string());
         remote_args.push(a);
+    }
+    if let Some(sid) = detect_agent_session_id(opts.agent_session_id) {
+        remote_args.push("--session-id".to_string());
+        remote_args.push(sid);
     }
     remote_args.push("--".to_string());
     remote_args.extend(opts.command);

@@ -4,6 +4,10 @@ use atock_core::protocol::{
     PauseRequest, ReorderQueueRequest, SetPriorityRequest, SubmitBgRequest, SubmitBgResponse,
     TaskEtaRow,
 };
+use atock_core::watchdog::{
+    PingTaskRequest, WatchdogCheckResponse, WatchdogLeaseRequest, WatchdogMemoryRequest,
+    WatchdogNoteRequest, WatchdogState, WatchdogSuspect,
+};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -47,13 +51,23 @@ pub fn build_router(daemon: Arc<DaemonState>, require_auth: bool) -> Router {
         .route("/v1/tasks/{id}/logs", get(get_task_logs))
         .route("/v1/tasks/{id}/priority", post(set_priority))
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
+        .route("/v1/tasks/{id}/ping", post(ping_task))
         .route("/v1/queue/reorder", post(reorder_queue))
         .route("/v1/host/pause", post(pause_host))
         .route("/v1/host/resume", post(resume_host))
+        // Decentralized watchdog routes
+        .route("/v1/watchdog/state", get(get_watchdog_state))
+        .route("/v1/watchdog/sync", post(sync_watchdog_state))
+        .route("/v1/watchdog/lease", post(acquire_watchdog_lease))
+        .route("/v1/watchdog/notes", post(add_watchdog_note))
+        .route("/v1/watchdog/memory", post(upsert_watchdog_memory))
+        .route("/v1/watchdog/suspects", get(get_local_watchdog_suspects))
+        .route("/v1/watchdog/check", get(get_cluster_watchdog_check))
         // Local UI proxy routes to control any configured peer (using local daemon's cluster token)
         .route("/v1/peers/{host}/tasks/{id}/cancel", post(proxy_peer_cancel))
         .route("/v1/peers/{host}/tasks/{id}/edit", post(proxy_peer_edit))
         .route("/v1/peers/{host}/tasks/{id}/logs", get(proxy_peer_logs))
+        .route("/v1/peers/{host}/tasks/{id}/ping", post(proxy_peer_ping))
         .route("/v1/peers/{host}/queue/reorder", post(proxy_peer_reorder))
         .route("/v1/peers/{host}/host/pause", post(proxy_peer_pause))
         .route("/v1/peers/{host}/host/resume", post(proxy_peer_resume))
@@ -372,6 +386,211 @@ async fn cancel_task(
         Ok(t) => Json(t).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, "cancel_error", e.to_string()),
     }
+}
+
+async fn ping_task(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<PingTaskRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    match st.daemon.ping_task(id, req.message, req.from).await {
+        Ok(t) => Json(t).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, "ping_error", e.to_string()),
+    }
+}
+
+async fn proxy_peer_ping(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath((host, id)): AxumPath<(String, u64)>,
+    Json(req): Json<PingTaskRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    if host == st.daemon.config.host.name {
+        return match st.daemon.ping_task(id, req.message, req.from).await {
+            Ok(t) => Json(t).into_response(),
+            Err(e) => api_err(StatusCode::BAD_REQUEST, "ping_error", e.to_string()),
+        };
+    }
+    forward_to_peer(
+        &st,
+        &host,
+        &format!("/v1/tasks/{id}/ping"),
+        serde_json::to_value(req).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn get_watchdog_state(State(st): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    Json(st.daemon.watchdog_state().await).into_response()
+}
+
+async fn sync_watchdog_state(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    Json(incoming): Json<WatchdogState>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let merged = st.daemon.merge_watchdog_state(&incoming).await;
+    Json(merged).into_response()
+}
+
+fn spawn_replicate_watchdog(daemon: Arc<DaemonState>, state: WatchdogState) {
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        for pcfg in daemon.config.peers.values() {
+            if let Some(ref direct) = pcfg.direct {
+                let url = format!("{}/v1/watchdog/sync", direct.trim_end_matches('/'));
+                if let Ok(resp) = client
+                    .post(&url)
+                    .bearer_auth(&daemon.token)
+                    .json(&state)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(peer_state) = resp.json::<WatchdogState>().await {
+                            daemon.merge_watchdog_state(&peer_state).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn acquire_watchdog_lease(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<WatchdogLeaseRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let (acquired, state) = st.daemon.acquire_watchdog_lease(req).await;
+    if acquired {
+        spawn_replicate_watchdog(Arc::clone(&st.daemon), state.clone());
+    }
+    Json(serde_json::json!({ "acquired": acquired, "state": state })).into_response()
+}
+
+async fn add_watchdog_note(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<WatchdogNoteRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let state = st.daemon.add_watchdog_note(req).await;
+    spawn_replicate_watchdog(Arc::clone(&st.daemon), state.clone());
+    Json(state).into_response()
+}
+
+async fn upsert_watchdog_memory(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<WatchdogMemoryRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let state = st.daemon.upsert_watchdog_memory(req).await;
+    spawn_replicate_watchdog(Arc::clone(&st.daemon), state.clone());
+    Json(state).into_response()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalSuspectsPayload {
+    host: String,
+    running: usize,
+    suspects: Vec<WatchdogSuspect>,
+}
+
+async fn get_local_watchdog_suspects(State(st): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let (running, suspects) = st.daemon.local_watchdog_suspects().await;
+    Json(LocalSuspectsPayload {
+        host: st.daemon.config.host.name.clone(),
+        running,
+        suspects,
+    })
+    .into_response()
+}
+
+async fn get_cluster_watchdog_check(State(st): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let (local_running, mut all_suspects) = st.daemon.local_watchdog_suspects().await;
+    let mut checked_hosts = vec![st.daemon.config.host.name.clone()];
+    let mut total_running = local_running;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    for (name, pcfg) in &st.daemon.config.peers {
+        let Some(ref direct) = pcfg.direct else {
+            continue;
+        };
+        let base = direct.trim_end_matches('/');
+        // Sync watchdog state first so we have latest notes/lease from peer
+        let local_wd = st.daemon.watchdog_state().await;
+        if let Ok(r) = client
+            .post(format!("{base}/v1/watchdog/sync"))
+            .bearer_auth(&st.daemon.token)
+            .json(&local_wd)
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                if let Ok(peer_wd) = r.json::<WatchdogState>().await {
+                    st.daemon.merge_watchdog_state(&peer_wd).await;
+                }
+            }
+        }
+        if let Ok(r) = client
+            .get(format!("{base}/v1/watchdog/suspects"))
+            .bearer_auth(&st.daemon.token)
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                if let Ok(payload) = r.json::<LocalSuspectsPayload>().await {
+                    checked_hosts.push(name.clone());
+                    total_running += payload.running;
+                    all_suspects.extend(payload.suspects);
+                }
+            }
+        }
+    }
+
+    let state = st.daemon.watchdog_state().await;
+    Json(WatchdogCheckResponse {
+        checked_hosts,
+        total_running,
+        suspects: all_suspects,
+        state,
+    })
+    .into_response()
 }
 
 async fn pause_host(

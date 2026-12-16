@@ -1,119 +1,129 @@
 import AppKit
-import SwiftUI
+import Foundation
+
+struct TerminalApp: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let appPath: String
+}
 
 @MainActor
 final class LogWindowManager {
     static let shared = LogWindowManager()
-    private var windows: [String: NSWindow] = [:]
 
-    func open(store: DaemonStore, host: String, task: AtockTask) {
-        let key = "\(host)#\(task.id)"
-        if let existing = windows[key], existing.isVisible {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
+    private static let candidates: [TerminalApp] = [
+        TerminalApp(id: "ghostty", name: "Ghostty", appPath: "/Applications/Ghostty.app"),
+        TerminalApp(id: "iterm", name: "iTerm", appPath: "/Applications/iTerm.app"),
+        TerminalApp(id: "wezterm", name: "WezTerm", appPath: "/Applications/WezTerm.app"),
+        TerminalApp(id: "kitty", name: "Kitty", appPath: "/Applications/kitty.app"),
+        TerminalApp(id: "alacritty", name: "Alacritty", appPath: "/Applications/Alacritty.app"),
+        TerminalApp(id: "warp", name: "Warp", appPath: "/Applications/Warp.app"),
+        TerminalApp(id: "terminal", name: "Terminal", appPath: "/System/Applications/Utilities/Terminal.app"),
+    ]
 
-        let view = TaskLogView(store: store, host: host, task: task)
-        let hosting = NSHostingController(rootView: view)
-        let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 420),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        win.title = "#\(task.id) \(task.displayTitle) — \(host)"
-        win.contentViewController = hosting
-        win.isReleasedWhenClosed = false
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        windows[key] = win
-    }
-}
-
-@MainActor
-@Observable
-final class TaskLogModel {
-    var text: String = "Loading output..."
-    var lastUpdated: String = ""
-    private var pollTask: Task<Void, Never>?
-
-    func start(store: DaemonStore, host: String, taskId: UInt64) {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let output = await store.fetchLogs(host: host, taskId: taskId, tail: 300)
-                guard let self, !Task.isCancelled else { return }
-                self.text = output.isEmpty ? "(no output yet)" : output
-                let fmt = DateFormatter()
-                fmt.dateFormat = "HH:mm:ss"
-                self.lastUpdated = fmt.string(from: Date())
-                try? await Task.sleep(for: .milliseconds(1500))
-            }
-        }
+    func installedTerminals() -> [TerminalApp] {
+        Self.candidates.filter { FileManager.default.fileExists(atPath: $0.appPath) }
     }
 
-    func stop() {
-        pollTask?.cancel()
-        pollTask = nil
+    func open(store: DaemonStore, host: String, task: AtockTask, using terminalId: String? = nil) {
+        let installed = installedTerminals()
+        let chosen = terminalId.flatMap { id in installed.first(where: { $0.id == id }) }
+            ?? installed.first
+            ?? TerminalApp(id: "terminal", name: "Terminal", appPath: "/System/Applications/Utilities/Terminal.app")
+
+        let atockBin = findAtockBinary()
+        let isLocal = (host == store.cluster?.localHost)
+        let title = "#\(task.id) \(task.displayTitle) — \(host)"
+
+        var atockArgs = ["logs", "-f", String(task.id)]
+        if !isLocal {
+            atockArgs += ["--on", host]
+        }
+
+        switch chosen.id {
+        case "ghostty":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var args = [
+                "-na", chosen.appPath,
+                "--args",
+                "--title=\(title)",
+                "--wait-after-command=true",
+                "-e", atockBin,
+            ]
+            args.append(contentsOf: atockArgs)
+            proc.arguments = args
+            try? proc.run()
+
+        case "iterm":
+            let cmdLine = ([atockBin] + atockArgs).map(shellQuote).joined(separator: " ")
+            let escaped = cmdLine.replacingOccurrences(of: "\"", with: "\\\"")
+            let script = """
+            tell application "iTerm"
+                activate
+                create window with default profile command "\(escaped)"
+            end tell
+            """
+            runAppleScript(script)
+
+        case "kitty":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var args = ["-na", chosen.appPath, "--args", "--hold", "--title", title, atockBin]
+            args.append(contentsOf: atockArgs)
+            proc.arguments = args
+            try? proc.run()
+
+        case "wezterm":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var args = ["-na", chosen.appPath, "--args", "start", "--", atockBin]
+            args.append(contentsOf: atockArgs)
+            proc.arguments = args
+            try? proc.run()
+
+        case "alacritty":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var args = ["-na", chosen.appPath, "--args", "--hold", "-t", title, "-e", atockBin]
+            args.append(contentsOf: atockArgs)
+            proc.arguments = args
+            try? proc.run()
+
+        default:
+            let cmdLine = ([atockBin] + atockArgs).map(shellQuote).joined(separator: " ")
+            let escaped = cmdLine.replacingOccurrences(of: "\"", with: "\\\"")
+            let script = """
+            tell application "Terminal"
+                activate
+                do script "\(escaped)"
+            end tell
+            """
+            runAppleScript(script)
+        }
     }
-}
 
-struct TaskLogView: View {
-    let store: DaemonStore
-    let host: String
-    let task: AtockTask
-    private let model = TaskLogModel()
+    private func runAppleScript(_ source: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", source]
+        try? proc.run()
+    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                AgentIconView(agent: task.agent)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(task.displayTitle)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text("$ \(task.fullCommand)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                Spacer()
-                if !model.lastUpdated.isEmpty {
-                    Text("read-only · \(model.lastUpdated)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-                Button("Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.text, forType: .string)
-                }
-                .controlSize(.small)
+    private func findAtockBinary() -> String {
+        for path in [
+            "/opt/homebrew/bin/atock",
+            "/usr/local/bin/atock",
+            NSHomeDirectory() + "/.local/bin/atock",
+        ] {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        return "atock"
+    }
 
-            Divider()
-
-            ScrollView([.vertical, .horizontal]) {
-                Text(model.text)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.90, green: 0.93, blue: 0.95))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-            }
-            .background(Color(red: 0.05, green: 0.07, blue: 0.09))
-        }
-        .frame(minWidth: 520, minHeight: 300)
-        .onAppear {
-            model.start(store: store, host: host, taskId: task.id)
-        }
-        .onDisappear {
-            model.stop()
-        }
+    private func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

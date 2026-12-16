@@ -743,6 +743,7 @@ mod tests {
             over_max_warned_at: None,
             over_max_killed: false,
             agent: None,
+            agent_session_id: None,
             enqueued_at: Utc::now(),
             started_at: None,
             ended_at: None,

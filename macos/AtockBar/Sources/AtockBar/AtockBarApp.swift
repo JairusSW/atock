@@ -376,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.draggingId = nil
         store.dropSplitTargetId = nil
         store.contextMenu = nil
+        store.showOpenWithSubmenu = false
         store.hoveredMenuItem = nil
     }
 }

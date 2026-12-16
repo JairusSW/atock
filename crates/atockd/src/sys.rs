@@ -1,5 +1,6 @@
 use atock_core::model::HostVitals;
-#[cfg(target_os = "macos")]
+use atock_core::watchdog::{ProcNode, ProcessTreeStats};
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 /// Returns a value that uniquely identifies the current OS boot session.
@@ -151,6 +152,155 @@ pub fn is_zombie(pid: u32) -> bool {
         let _ = pid;
         false
     }
+}
+
+/// Returns true if the process is currently stopped (`T` / `t`, e.g. SIGSTOP/SIGTTIN/SIGTTOU).
+pub fn is_stopped(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, after)) = stat.rsplit_once(')') {
+                if let Some(state) = after.split_whitespace().next() {
+                    return state == "T" || state == "t";
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "state="])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            return s.trim().starts_with('T');
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Snapshot CPU, RSS, state, and command names across the entire descendant process tree
+/// rooted at `root_pid` (and/or belonging to `pgid`). Called on-demand for watchdog suspects only.
+pub fn sample_process_tree(root_pid: Option<u32>, pgid: Option<u32>) -> Option<ProcessTreeStats> {
+    if root_pid.is_none() && pgid.is_none() {
+        return None;
+    }
+    let out = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid=,state=,%cpu=,rss=,comm="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    struct Row {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        state: String,
+        cpu: f32,
+        rss_mb: f32,
+        comm: String,
+    }
+    let mut rows = Vec::new();
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(p_pgid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(state) = parts.next() else { continue };
+        let cpu = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+        let rss_kb = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        let short_comm = comm
+            .rsplit('/')
+            .next()
+            .unwrap_or(&comm)
+            .to_string();
+        children_by_ppid.entry(ppid).or_default().push(pid);
+        rows.push(Row {
+            pid,
+            ppid,
+            pgid: p_pgid,
+            state: state.to_string(),
+            cpu,
+            rss_mb: (rss_kb / 1024.0 * 10.0).round() / 10.0,
+            comm: short_comm,
+        });
+    }
+
+    let mut matched: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = Vec::new();
+    if let Some(rp) = root_pid {
+        if rp > 0 {
+            matched.insert(rp);
+            stack.push(rp);
+        }
+    }
+    if let Some(g) = pgid {
+        if g > 0 {
+            for r in &rows {
+                if r.pgid == g && matched.insert(r.pid) {
+                    stack.push(r.pid);
+                }
+            }
+        }
+    }
+    while let Some(p) = stack.pop() {
+        if let Some(kids) = children_by_ppid.get(&p) {
+            for &k in kids {
+                if matched.insert(k) {
+                    stack.push(k);
+                }
+            }
+        }
+    }
+    let _ = rows.iter().map(|r| r.ppid).count();
+
+    let mut nodes: Vec<ProcNode> = rows
+        .into_iter()
+        .filter(|r| matched.contains(&r.pid))
+        .map(|r| ProcNode {
+            pid: r.pid,
+            state: r.state,
+            cpu_pct: (r.cpu * 10.0).round() / 10.0,
+            rss_mb: r.rss_mb,
+            comm: r.comm,
+        })
+        .collect();
+
+    if nodes.is_empty() {
+        return None;
+    }
+
+    let process_count = nodes.len();
+    let total_cpu_pct = (nodes.iter().map(|n| n.cpu_pct).sum::<f32>() * 10.0).round() / 10.0;
+    let total_rss_mb = (nodes.iter().map(|n| n.rss_mb).sum::<f32>() * 10.0).round() / 10.0;
+    nodes.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.rss_mb
+                    .partial_cmp(&a.rss_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    nodes.truncate(6);
+
+    Some(ProcessTreeStats {
+        process_count,
+        total_cpu_pct,
+        total_rss_mb,
+        top_procs: nodes,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]

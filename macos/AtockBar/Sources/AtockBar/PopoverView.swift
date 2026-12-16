@@ -32,6 +32,7 @@ struct PopoverView: View {
                         .onTapGesture {
                             withAnimation(.easeInOut(duration: 0.10)) {
                                 store.contextMenu = nil
+                                store.showOpenWithSubmenu = false
                                 store.hoveredMenuItem = nil
                             }
                         }
@@ -57,58 +58,103 @@ struct PopoverView: View {
     // MARK: - Minimal Host Switcher
 
     private var hostStrip: some View {
-        HStack(spacing: 4) {
-            if let hosts = store.cluster?.hosts {
-                ForEach(hosts) { h in
-                    hostPill(h)
+        HStack(spacing: 6) {
+            if let hosts = store.cluster?.hosts, !hosts.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(hosts) { h in
+                        hostPill(h)
+                    }
                 }
+                .padding(3)
+                .background(Color.primary.opacity(0.055))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                )
             }
-            Spacer()
-            if let host = store.activeHostSnapshot, host.online {
-                if host.pause.paused {
-                    Button {
-                        store.setPaused(host: host, paused: false)
-                    } label: {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.yellow)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    HStack(spacing: 2) {
-                        Button {
-                            store.setPaused(host: host, paused: true, drain: true)
-                        } label: {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
 
-                        Button {
-                            store.setPaused(host: host, paused: true, drain: false)
-                        } label: {
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+            if let host = store.activeHostSnapshot, host.online {
+                hostControlPill(host)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, 8)
+    }
+
+    private func hostControlPill(_ host: HostSnapshot) -> some View {
+        HStack(spacing: 2) {
+            if host.pause.paused {
+                Button {
+                    store.setPaused(host: host, paused: false)
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.yellow)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            store.hoveredControl == "resume"
+                                ? Color.yellow.opacity(0.14)
+                                : Color.clear
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { store.hoveredControl = $0 ? "resume" : (store.hoveredControl == "resume" ? nil : store.hoveredControl) }
+                .help("Resume queue")
+            } else {
+                Button {
+                    store.setPaused(host: host, paused: true, drain: true)
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(store.hoveredControl == "drain" ? .primary : .secondary)
+                        .frame(width: 28, height: 30)
+                        .background(
+                            store.hoveredControl == "drain"
+                                ? Color.primary.opacity(0.08)
+                                : Color.clear
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { store.hoveredControl = $0 ? "drain" : (store.hoveredControl == "drain" ? nil : store.hoveredControl) }
+                .help("Drain queue, then pause")
+
+                Button {
+                    store.setPaused(host: host, paused: true, drain: false)
+                } label: {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(store.hoveredControl == "pause" ? .primary : .secondary)
+                        .frame(width: 28, height: 30)
+                        .background(
+                            store.hoveredControl == "pause"
+                                ? Color.primary.opacity(0.08)
+                                : Color.clear
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { store.hoveredControl = $0 ? "pause" : (store.hoveredControl == "pause" ? nil : store.hoveredControl) }
+                .help("Pause new tasks now")
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.055))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
     }
 
     private func hostPill(_ h: HostSnapshot) -> some View {
         let selected = store.activeHostSnapshot?.host == h.host
+        let hovered = store.hoveredHost == h.host
         let dot: Color = {
             if !h.online { return .secondary.opacity(0.35) }
             if h.pause.paused { return .yellow }
@@ -119,27 +165,51 @@ struct PopoverView: View {
         let eta = !h.online ? "off" : (h.pause.paused ? "paused" : formatCompactEta(h.headlineWaitSecs))
 
         return Button {
-            store.selectedHost = h.host
-            store.draggingId = nil
-            store.expandedTaskId = nil
-            store.localQueueOrder = store.activeHostSnapshot?.queued ?? []
+            withAnimation(.easeOut(duration: 0.12)) {
+                store.selectedHost = h.host
+                store.draggingId = nil
+                store.expandedTaskId = nil
+                store.localQueueOrder = store.activeHostSnapshot?.queued ?? []
+            }
         } label: {
             HStack(spacing: 5) {
                 Circle()
                     .fill(dot)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 6.5, height: 6.5)
                 Text(h.host)
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Color.primary : (h.online ? Color.primary.opacity(0.75) : Color.secondary))
+                    .lineLimit(1)
                 Text(eta)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(selected ? Color.primary.opacity(0.08) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .frame(maxWidth: .infinity, minHeight: 30)
+            .padding(.horizontal, 8)
+            .background(
+                selected
+                    ? Color.primary.opacity(0.11)
+                    : (hovered ? Color.primary.opacity(0.05) : Color.clear)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 6.5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6.5)
+                    .strokeBorder(
+                        selected ? Color.primary.opacity(0.10) : Color.clear,
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6.5))
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            if isHovering {
+                store.hoveredHost = h.host
+            } else if store.hoveredHost == h.host {
+                store.hoveredHost = nil
+            }
+        }
     }
 
     // MARK: - Song Queue Body (Now Playing + Up Next)
@@ -282,6 +352,7 @@ struct PopoverView: View {
                 }
                 .overlay(RightClickCatcher {
                     withAnimation(.easeInOut(duration: 0.10)) {
+                        store.showOpenWithSubmenu = false
                         store.contextMenu = ContextMenuTarget(host: host, task: task, isRunning: true)
                     }
                 })
@@ -464,6 +535,7 @@ struct PopoverView: View {
         .overlay(RightClickCatcher {
             if let h = store.activeHostSnapshot {
                 withAnimation(.easeInOut(duration: 0.10)) {
+                    store.showOpenWithSubmenu = false
                     store.contextMenu = ContextMenuTarget(host: h, task: task, isRunning: false)
                 }
             }
@@ -540,9 +612,51 @@ struct PopoverView: View {
 
             Divider().opacity(0.4)
 
-            contextActionRow(id: "output", label: "View Output", icon: "terminal") {
+            contextActionRow(id: "open", label: "Open", icon: "terminal") {
                 LogWindowManager.shared.open(store: store, host: host.host, task: task)
             }
+
+            // Open With > inline submenu using the same minimal card style
+            Button {
+                withAnimation(.easeInOut(duration: 0.10)) {
+                    store.showOpenWithSubmenu.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.system(size: 10.5))
+                        .frame(width: 14)
+                    Text("Open With")
+                        .font(.system(size: 11.5))
+                    Spacer()
+                    Image(systemName: store.showOpenWithSubmenu ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(store.hoveredMenuItem == "open-with" ? Color.primary.opacity(0.08) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in
+                store.hoveredMenuItem = inside ? "open-with" : (store.hoveredMenuItem == "open-with" ? nil : store.hoveredMenuItem)
+            }
+
+            if store.showOpenWithSubmenu {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(LogWindowManager.shared.installedTerminals()) { term in
+                        contextActionRow(id: "open-\(term.id)", label: term.name, icon: "chevron.right") {
+                            LogWindowManager.shared.open(store: store, host: host.host, task: task, using: term.id)
+                        }
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.vertical, 2)
+            }
+
             contextActionRow(id: "copy-cmd", label: "Copy Command", icon: "doc.on.doc") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(task.fullCommand, forType: .string)

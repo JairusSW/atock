@@ -1,6 +1,7 @@
 use crate::state::DaemonState;
 use atock_core::config::PeerConfig;
 use atock_core::model::HostSnapshot;
+use atock_core::watchdog::WatchdogState;
 use futures_util::StreamExt;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -10,9 +11,95 @@ use tokio::process::{Child, Command};
 pub fn spawn_peer_supervisors(state: Arc<DaemonState>) {
     for (name, pcfg) in state.config.peers.clone() {
         let st = Arc::clone(&state);
+        let ssh_target = pcfg.ssh.clone();
+        let peer_name = name.clone();
         tokio::spawn(async move {
             peer_loop(st, name, pcfg).await;
         });
+        // Keep a persistent SSH ControlMaster tunnel open for every peer with an `ssh` target
+        if let Some(target) = ssh_target {
+            tokio::spawn(async move {
+                ssh_master_loop(peer_name, target).await;
+            });
+        }
+    }
+}
+
+/// Owns and supervises a persistent SSH ControlMaster connection to a peer so
+/// `ssh`, `rsync`, and agent commands always have a warm, auto-healing tunnel ready.
+async fn ssh_master_loop(_peer_name: String, ssh_target: String) {
+    let mut backoff_secs = 2u64;
+
+    loop {
+        // If an external healthy ControlMaster is already open for this target, wait and re-check.
+        let check_ok = Command::new("ssh")
+            .args(["-O", "check", "-o", "BatchMode=yes", &ssh_target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if check_ok {
+            backoff_secs = 2;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            continue;
+        }
+
+        // Clean up any stale ControlMaster socket before opening a fresh one.
+        let _ = Command::new("ssh")
+            .args(["-O", "exit", "-o", "BatchMode=yes", &ssh_target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-N",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "TCPKeepAlive=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            &ssh_target,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let _ = child.wait().await;
+                if started.elapsed() >= Duration::from_secs(30) {
+                    backoff_secs = 2;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
+                }
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
     }
 }
 
@@ -94,6 +181,9 @@ async fn stream_peer_sse(
     let mut poll_interval = tokio::time::interval(Duration::from_secs(15));
     poll_interval.tick().await; // skip immediate tick
 
+    // Initial watchdog state sync on connect/reconnect
+    sync_watchdog_with_peer(state, client, base_url).await;
+
     loop {
         tokio::select! {
             chunk_opt = tokio::time::timeout(Duration::from_secs(35), stream.next()) => {
@@ -141,6 +231,7 @@ async fn stream_peer_sse(
                         state.update_peer_snapshot(name, snap).await;
                         got_any = true;
                     }
+                    sync_watchdog_with_peer(state, client, base_url).await;
                 } else {
                     break;
                 }
@@ -149,6 +240,29 @@ async fn stream_peer_sse(
     }
 
     if got_any { Ok(()) } else { Err(()) }
+}
+
+async fn sync_watchdog_with_peer(
+    state: &Arc<DaemonState>,
+    client: &reqwest::Client,
+    base_url: &str,
+) {
+    let local = state.watchdog_state().await;
+    let url = format!("{base_url}/v1/watchdog/sync");
+    if let Ok(resp) = client
+        .post(&url)
+        .bearer_auth(&state.token)
+        .timeout(Duration::from_secs(4))
+        .json(&local)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(remote_merged) = resp.json::<WatchdogState>().await {
+                state.merge_watchdog_state(&remote_merged).await;
+            }
+        }
+    }
 }
 
 async fn open_ssh_tunnel(ssh_target: &str, remote_port: u16) -> Option<(u16, Child)> {

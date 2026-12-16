@@ -17,8 +17,11 @@ final class DaemonStore {
     var draggingId: UInt64?
     var dropSplitTargetId: UInt64?
     var hoveredTaskId: UInt64?
+    var hoveredHost: String?
+    var hoveredControl: String?
     var expandedTaskId: UInt64?
     var contextMenu: ContextMenuTarget?
+    var showOpenWithSubmenu: Bool = false
     var hoveredMenuItem: String?
     var onStatusChange: (() -> Void)?
 

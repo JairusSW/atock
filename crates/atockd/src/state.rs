@@ -8,6 +8,10 @@ use atock_core::model::{
     StallInfo, Task, TaskSpec, TaskState,
 };
 use atock_core::protocol::{DaemonExecMsg, EditTaskRequest, TaskAlert};
+use atock_core::watchdog::{
+    WatchdogLease, WatchdogLeaseRequest, WatchdogMemory, WatchdogMemoryRequest, WatchdogNote,
+    WatchdogNoteRequest, WatchdogState, WatchdogSuspect,
+};
 use atock_core::format_duration;
 use atock_core::scheduler::{SchedulerContext, decide_dispatch, simulate};
 use chrono::{DateTime, Utc};
@@ -43,6 +47,8 @@ struct Inner {
     stall_trackers: HashMap<u64, StallTracker>,
     /// Live snapshots of configured peers.
     peers: BTreeMap<String, HostSnapshot>,
+    /// Synced decentralized watchdog lease, capped notes, and durable memory.
+    watchdog_state: WatchdogState,
 }
 
 pub struct DaemonState {
@@ -68,6 +74,7 @@ impl DaemonState {
         let mut recent = db.load_recent_terminal(30)?;
         let pause = db.get_pause();
         let last_task_ended_at = db.get_last_ended();
+        let watchdog_state = db.get_watchdog_state();
         let mut terminal_states: HashMap<u64, TaskState> = db
             .load_recent_terminal_states(500)?
             .into_iter()
@@ -182,6 +189,7 @@ impl DaemonState {
                 client_channels: HashMap::new(),
                 stall_trackers,
                 peers,
+                watchdog_state,
             }),
             local_tx,
             cluster_tx,
@@ -311,6 +319,7 @@ impl DaemonState {
             over_max_warned_at: None,
             over_max_killed: false,
             agent: spec.agent,
+            agent_session_id: spec.agent_session_id,
             enqueued_at: Utc::now(),
             started_at: None,
             ended_at: None,
@@ -1217,6 +1226,289 @@ impl DaemonState {
             self.broadcast_snapshots().await;
         }
     }
+
+    // ─── Decentralized Watchdog ───────────────────────────────────────────────
+
+    pub async fn watchdog_state(&self) -> WatchdogState {
+        self.inner.lock().await.watchdog_state.clone()
+    }
+
+    pub async fn merge_watchdog_state(&self, other: &WatchdogState) -> WatchdogState {
+        let mut inner = self.inner.lock().await;
+        inner.watchdog_state.merge(other);
+        let _ = self.db.set_watchdog_state(&inner.watchdog_state);
+        inner.watchdog_state.clone()
+    }
+
+    pub async fn acquire_watchdog_lease(
+        &self,
+        req: WatchdogLeaseRequest,
+    ) -> (bool, WatchdogState) {
+        let now = Utc::now();
+        let mut inner = self.inner.lock().await;
+        let can_take = if req.force {
+            true
+        } else {
+            match &inner.watchdog_state.lease {
+                None => true,
+                Some(cur) => cur.holder == req.holder || cur.expires_at <= now,
+            }
+        };
+        if can_take {
+            inner.watchdog_state.lease = Some(WatchdogLease {
+                holder: req.holder,
+                updated_at: now,
+                expires_at: now + chrono::Duration::seconds(req.ttl_secs.max(60) as i64),
+                mode: req.mode,
+            });
+            let _ = self.db.set_watchdog_state(&inner.watchdog_state);
+        }
+        (can_take, inner.watchdog_state.clone())
+    }
+
+    pub async fn add_watchdog_note(&self, req: WatchdogNoteRequest) -> WatchdogState {
+        let now = Utc::now();
+        let mut inner = self.inner.lock().await;
+        let note = WatchdogNote {
+            id: format!("{}-{}", req.host, uuid::Uuid::new_v4().simple()),
+            created_at: now,
+            host: req.host,
+            task_id: req.task_id,
+            task_host: req.task_host,
+            kind: req.kind,
+            fingerprint: req.fingerprint,
+            text: req.text,
+        };
+        inner.watchdog_state.push_note(note);
+        let _ = self.db.set_watchdog_state(&inner.watchdog_state);
+        inner.watchdog_state.clone()
+    }
+
+    pub async fn upsert_watchdog_memory(&self, req: WatchdogMemoryRequest) -> WatchdogState {
+        let now = Utc::now();
+        let mut inner = self.inner.lock().await;
+        let entry = WatchdogMemory {
+            key: req.key,
+            updated_at: now,
+            author_host: req.author_host,
+            text: req.text,
+            deleted: req.delete,
+        };
+        inner.watchdog_state.upsert_memory(entry);
+        let _ = self.db.set_watchdog_state(&inner.watchdog_state);
+        inner.watchdog_state.clone()
+    }
+
+    pub async fn local_watchdog_suspects(&self) -> (usize, Vec<WatchdogSuspect>) {
+        let (running, vitals) = {
+            let inner = self.inner.lock().await;
+            (inner.running.clone(), inner.vitals.clone())
+        };
+        let total = running.len();
+        let now = Utc::now();
+        let mut suspects = Vec::new();
+
+        for task in running {
+            let elapsed_secs = task
+                .started_at
+                .map(|s| (now - s).num_seconds().max(0) as u64)
+                .unwrap_or(0);
+            let stats = self
+                .db
+                .duration_stats(&task.category, &task.signature, task.project_key());
+            let stalled = task.stall.as_ref().map(|s| s.stalled).unwrap_or(false);
+            let stall_idle_secs = task.stall.as_ref().map(|s| s.idle_secs).unwrap_or(0);
+            let process_stopped = task
+                .child_pid
+                .map(sys::is_stopped)
+                .unwrap_or(false);
+
+            let mut reasons = Vec::new();
+            if stalled {
+                reasons.push(format!("stalled (idle {}s)", stall_idle_secs));
+            }
+            if process_stopped {
+                reasons.push("process stopped (T state / SIGSTOP)".to_string());
+            }
+            if let Some(max_s) = task.max_duration_secs {
+                if elapsed_secs > max_s {
+                    reasons.push(format!(
+                        "over --max ({} > {})",
+                        format_duration(elapsed_secs),
+                        format_duration(max_s)
+                    ));
+                }
+            }
+            match &stats {
+                Some(st) if st.count >= 3 => {
+                    if elapsed_secs > st.threshold_2sigma_secs {
+                        reasons.push(format!(
+                            "over 2σ ({} > {}, mean={} σ={} n={})",
+                            format_duration(elapsed_secs),
+                            format_duration(st.threshold_2sigma_secs),
+                            format_duration(st.mean_secs.round() as u64),
+                            format_duration(st.stddev_secs.round() as u64),
+                            st.count
+                        ));
+                    }
+                }
+                _ => {
+                    let floor = ((task.est_duration_secs as f64) * 2.5).ceil() as u64;
+                    let threshold = floor.max(900);
+                    if elapsed_secs > threshold {
+                        reasons.push(format!(
+                            "over 2.5× est without history ({} > {})",
+                            format_duration(elapsed_secs),
+                            format_duration(threshold)
+                        ));
+                    }
+                }
+            }
+
+            if !reasons.is_empty() {
+                let (log_size_bytes, log_age_secs, log_fingerprint, log_tail) =
+                    read_log_tail_and_fingerprint(task.log_path.as_deref(), 80, 6144);
+                let tree = sys::sample_process_tree(task.child_pid, task.child_pgid);
+                suspects.push(WatchdogSuspect {
+                    host: self.config.host.name.clone(),
+                    task_id: task.id,
+                    category: task.category.clone(),
+                    description: task.display_name(),
+                    command: task.command.clone(),
+                    cwd: task.cwd.clone(),
+                    agent: task.agent.clone(),
+                    agent_session_id: task.agent_session_id.clone(),
+                    elapsed_secs,
+                    est_duration_secs: task.est_duration_secs,
+                    max_duration_secs: task.max_duration_secs,
+                    kill_after_secs: task.kill_after_secs,
+                    cpu_pct: task.cpu_pct,
+                    rss_mb: task.rss_mb,
+                    tree,
+                    host_cpu_pct: Some(vitals.cpu_pct),
+                    host_load_1m: Some(vitals.load_avg_1m),
+                    host_mem_used_mb: Some(vitals.mem_used_mb),
+                    host_mem_total_mb: Some(vitals.mem_total_mb),
+                    stalled,
+                    stall_idle_secs,
+                    process_stopped,
+                    stats,
+                    reasons,
+                    log_size_bytes,
+                    log_age_secs,
+                    log_fingerprint,
+                    log_tail,
+                });
+            }
+        }
+
+        (total, suspects)
+    }
+
+    pub async fn ping_task(
+        &self,
+        id: u64,
+        message: String,
+        from: Option<String>,
+    ) -> Result<Task> {
+        let sender = from.unwrap_or_else(|| "watchdog".to_string());
+        let banner = format!("[atock {sender}] {message}");
+        let (task, alert, log_path) = {
+            let mut inner_guard = self.inner.lock().await;
+            let inner = &mut *inner_guard;
+            let now = Utc::now();
+            let Some(task) = inner
+                .running
+                .iter_mut()
+                .chain(inner.queued.iter_mut())
+                .find(|t| t.id == id)
+            else {
+                bail!("task #{id} is not active");
+            };
+            task.status_note = Some(format!("{sender}: {message}"));
+            let _ = self.db.upsert_task(task);
+            let elapsed_secs = task
+                .started_at
+                .map(|s| (now - s).num_seconds().max(0) as u64)
+                .unwrap_or(0);
+            let alert = TaskAlert {
+                kind: "watchdog_ping".to_string(),
+                host: self.config.host.name.clone(),
+                task_id: task.id,
+                category: task.category.clone(),
+                agent: task.agent.clone(),
+                cwd: task.cwd.clone(),
+                description: task.display_name(),
+                elapsed_secs,
+                message: banner.clone(),
+                timestamp: now,
+            };
+            let log_path = task.log_path.clone();
+            let task_clone = task.clone();
+            if let Some(tx) = inner.client_channels.get(&id) {
+                let _ = tx.send(DaemonExecMsg::Warning {
+                    task_id: id,
+                    code: "watchdog_ping".to_string(),
+                    message: banner.clone(),
+                });
+            }
+            (task_clone, alert, log_path)
+        };
+
+        // Also append the ping line to the task's log file so `atock logs` shows it
+        if let Some(path) = log_path {
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) {
+                use std::io::Write;
+                let _ = writeln!(f, "\n{banner}");
+            }
+        }
+
+        let _ = self.alert_tx.send(alert);
+        self.broadcast_snapshots().await;
+        Ok(task)
+    }
+}
+
+fn read_log_tail_and_fingerprint(
+    path: Option<&str>,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (u64, Option<u64>, String, String) {
+    let Some(p) = path else {
+        return (0, None, "0:0".to_string(), String::new());
+    };
+    let log_age_secs = std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mt| mt.elapsed().ok())
+        .map(|d| d.as_secs());
+    let Ok(raw) = std::fs::read(p) else {
+        return (0, log_age_secs, "0:0".to_string(), String::new());
+    };
+    let total_len = raw.len() as u64;
+    let slice = if raw.len() > max_bytes * 2 {
+        &raw[raw.len() - max_bytes * 2..]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut tail = lines[start..].join("\n");
+    if tail.len() > max_bytes {
+        let mut idx = tail.len() - max_bytes;
+        while idx < tail.len() && !tail.is_char_boundary(idx) {
+            idx += 1;
+        }
+        tail = tail[idx..].to_string();
+    }
+    // FNV-1a 64-bit hash of the tail so we can detect zero-progress across ticks deterministically
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in tail.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (total_len, log_age_secs, format!("{total_len}:{h:016x}"), tail)
 }
 
 async fn spawn_bg_task(state: Arc<DaemonState>, task: Task) {

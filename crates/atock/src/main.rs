@@ -1,6 +1,7 @@
 mod display;
 mod exec;
 mod ui;
+mod watchdog;
 
 use anyhow::{Context, Result, bail};
 use atock_core::config::{Config, normalize_category};
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 const SUBCOMMANDS: &[&str] = &[
     "run", "status", "eta", "ls", "edit", "prio", "cancel", "inspect", "logs", "wait", "watch",
-    "host", "help", "version",
+    "watchdog", "host", "help", "version",
 ];
 
 #[tokio::main]
@@ -74,6 +75,7 @@ async fn dispatch(args: Vec<String>) -> Result<()> {
         "logs" | "log" => cmd_logs(&cfg, &args[1..]).await,
         "wait" => cmd_wait(&cfg, &args[1..]).await,
         "watch" => cmd_watch(&cfg, &args[1..]).await,
+        "watchdog" | "wd" => watchdog::cmd_watchdog(&cfg, &args[1..]).await,
         "host" => cmd_host(&cfg, &args[1..]).await,
         "run" => cmd_run(&cfg, &args[1..]).await,
         _ => {
@@ -129,6 +131,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
     let mut watch_stdin_eof = false;
     let mut on_host: Option<String> = None;
     let mut agent: Option<String> = None;
+    let mut agent_session_id: Option<String> = None;
 
     let mut i = 0;
     let mut cmd_start = None;
@@ -223,6 +226,9 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
             "--watch-stdin-eof" => {
                 watch_stdin_eof = true;
             }
+            "--session-id" => {
+                agent_session_id = Some(next_val(args, &mut i, a)?);
+            }
             "--json" => {
                 ui::set_json_mode(true);
             }
@@ -264,6 +270,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
         quiet,
         watch_stdin_eof,
         agent,
+        agent_session_id,
         command,
     };
 
@@ -289,6 +296,7 @@ async fn cmd_run(cfg: &Config, args: &[String]) -> Result<()> {
             max_duration_secs: opts.max_duration_secs,
             kill_after_secs: opts.kill_after_secs,
             agent: exec::detect_agent(opts.agent),
+            agent_session_id: exec::detect_agent_session_id(opts.agent_session_id),
             env: None,
         };
         let (base, auth) = resolve_host_api(cfg, on_host.as_deref())?;

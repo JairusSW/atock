@@ -106,6 +106,8 @@ pub struct TaskSpec {
     pub kill_after_secs: Option<u64>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub agent_session_id: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
 }
 
@@ -151,6 +153,8 @@ pub struct Task {
     pub over_max_killed: bool,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub agent_session_id: Option<String>,
     pub enqueued_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
